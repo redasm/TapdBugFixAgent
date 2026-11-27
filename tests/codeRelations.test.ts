@@ -5,7 +5,7 @@ import { describe, it, expect, vi } from "vitest";
 import { codeRelations } from "../src/codeRelations.js";
 import { P4Client } from "../src/p4.js";
 import { hasPatchEvidence } from "../src/attemptAudit.js";
-import { PiAudit } from "../src/piAudit.js";
+import { OmpAudit } from "../src/ompAudit.js";
 
 describe("source identity and provenance", () => {
   it("invalidates cached AST after content changes and bounds root traversal", () => {
@@ -36,7 +36,7 @@ describe("source identity and provenance", () => {
     } finally {fs.rmSync(root,{recursive:true,force:true});}
   });
   it("reports only observed tool errors and treats missing provider price as unknown",()=>{
-    const audit=new PiAudit();
+    const audit=new OmpAudit();
     audit.observe({type:"tool_execution_start"}); audit.observe({type:"tool_execution_end",isError:true});
     audit.observe({type:"message_end",message:{role:"assistant",usage:{cost:{total:0.02}}}});
     expect(audit.result()).toMatchObject({tool_calls:1,tool_errors:1,reported_model_cost:0.02});

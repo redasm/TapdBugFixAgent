@@ -1,12 +1,12 @@
-/** pi 编码 Agent 适配器：spawn `pi --mode json` + JSONL 事件流解析 + 取消/超时。
+/** OMP 编码 Agent 适配器：spawn `omp --print --mode json` + JSONL 事件流解析 + 取消/超时。
  *
- * - pi headless 模式输出 JSONL 事件：message_* / tool_execution_* / agent_end
+ * - omp headless 模式输出 JSONL 事件：message_* / tool_execution_* / agent_end
  * - tool_execution_start/update/end 含 toolName+args → 实时进度（debug 级事件）
  * - message_update 的 text_delta → 实时进度
  * - agent_end.messages → 拼接最终文本，用 FINAL_RESULT: 标记解析结构化结果
  *
  * 取消/超时：watchdog 每 0.2s 轮询 cancel 事件 → Windows taskkill /F /T 杀整棵
- * 进程树（防孤儿 node 进程占 p4 文件锁），再 proc.kill()。
+ * 进程树（防孤儿进程占 p4 文件锁），再 proc.kill()。
  */
 
 import { spawn, type ChildProcess } from "node:child_process";
@@ -14,25 +14,26 @@ import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import yaml from "js-yaml";
 import { defaultSearchPaths } from "./search.js";
-import { PiActivity } from "./piActivity.js";
-import { PiAudit } from "./piAudit.js";
+import { OmpActivity } from "./ompActivity.js";
+import { OmpAudit } from "./ompAudit.js";
 import { evidenceHash } from "./attemptAudit.js";
 import readline from "node:readline";
 import { fileURLToPath } from "node:url";
-import type { Config, PiConfig } from "./config.js";
+import type { Config, OmpConfig } from "./config.js";
 import {
   AGENT_ROLE_PURPOSE,
   SUB_AGENT_ORCHESTRATION_DEPTH,
   agentRoleModel,
   agentRoleTimeoutS,
-  piProviderModelIds,
+  ompProviderModelIds,
   type AgentRole,
 } from "./agentRoles.js";
 import { p4EnvFromConfig } from "./p4.js";
 import {
   inspectMcpServer,
-  piReadOnlyMcpTools,
+  ompReadOnlyMcpTools,
   probeMcpServer,
   resolveMcpServers,
 } from "./mcpServers.js";
@@ -43,26 +44,21 @@ import {
   type AgentMediaInput,
 } from "./media.js";
 
-let piCallSeq = 0;
+let ompCallSeq = 0;
 
-/** 本地短调用关联 ID：把一次 PiAgent.run 产生的全部进度/错误/结束行归属到一起。
+/** 本地短调用关联 ID：把一次 OmpAgent.run 产生的全部进度/错误/结束行归属到一起。
  *  只含序号与随机后缀，不含 prompt、参数或凭据；进程重启后重新计数，跨进程不保证唯一。
  *  用途：旧调用的 close/stderr 延迟到达时，能和新调用区分开（此前两者日志完全无法归属）。 */
-function newPiCallId(): string {
-  piCallSeq += 1;
+function newOmpCallId(): string {
+  ompCallSeq += 1;
   // 后缀补齐到 4 位：Math.random() 可能给出很短（甚至空）的 36 进制串。
   const suffix = Math.random().toString(36).slice(2, 6).padEnd(4, "0");
-  return `pi#${piCallSeq.toString(36)}-${suffix}`;
-}
-
-/** 统一的进度关联标签；所有本次调用的进度行都以它开头。 */
-function piCallTag(callId: string): string {
-  return `[${callId}]`;
+  return `omp#${ompCallSeq.toString(36)}-${suffix}`;
 }
 
 /** 首个事件只记录 type 作为诊断标识：限制为短标识符，无法识别（缺失/非字符串/含换行等）记为 unknown，
  *  绝不输出事件 payload 或 JSON 原文。 */
-function piEventTypeLabel(type: unknown): string {
+function ompEventTypeLabel(type: unknown): string {
   const text = typeof type === "string" ? type.trim() : "";
   return /^[A-Za-z0-9_.-]{1,40}$/.test(text) ? text : "unknown";
 }
@@ -117,6 +113,7 @@ export class AgentInvestigationLimitError extends AgentRuntimeError {
     message: string,
     readonly partialOutput = "",
     readonly wroteFile = false,
+    readonly sessionId?: string,
   ) {
     super(message);
   }
@@ -128,6 +125,7 @@ export class AgentTimeoutError extends AgentRuntimeError {
     message: string,
     readonly partialOutput = "",
     readonly wroteFile = false,
+    readonly sessionId?: string,
   ) {
     super(message);
   }
@@ -139,11 +137,11 @@ export function withRecoveryEvidence(original: unknown, recovery: unknown): unkn
       || !(recovery instanceof AgentTimeoutError || recovery instanceof AgentInvestigationLimitError)) return recovery;
   const message = `${original.message}；收尾失败: ${recovery.message}`;
   const trace = `原阶段轨迹:\n${original.partialOutput.slice(-22000)}\n收尾轨迹:\n${recovery.partialOutput.slice(-10000)}`;
+  const sid = recovery.sessionId ?? original.sessionId;
   return recovery instanceof AgentTimeoutError
-    ? new AgentTimeoutError(message, trace, original.wroteFile || recovery.wroteFile)
-    : new AgentInvestigationLimitError(message, trace, original.wroteFile || recovery.wroteFile);
+    ? new AgentTimeoutError(message, trace, original.wroteFile || recovery.wroteFile, sid)
+    : new AgentInvestigationLimitError(message, trace, original.wroteFile || recovery.wroteFile, sid);
 }
-
 export class CommandExecutionGuard {
   private count = 0;
   private readonly commandCounts = new Map<string, number>();
@@ -311,18 +309,18 @@ export type ParsedProgress =
   | { kind: "text"; text: string }
   | { kind: "event"; msg: string };
 
-/** 把一条 pi JSONL 事件行解析成进度项；无关行返回 undefined。
+/** 把一条 omp JSONL 事件行解析成进度项；无关行返回 undefined。
  *
- *  kind="text"：message_update 的文本增量（PiAgent 会把相邻增量合并后再上报，
+ *  kind="text"：message_update 的文本增量（OmpAgent 会把相邻增量合并后再上报，
  *  避免逐 token 落库把事件表刷爆——实测一次修复曾产生 2 万条 debug 事件）。
  *  kind="event"：工具调用等自成一条的进度消息。
  *
- *  pi 真实事件形状（pi-agent-core 确认）：
+ *  omp 真实事件形状：
  *  - tool_execution_start: { type, toolName, args }
  *  - tool_execution_end:   { type, toolName, result }
- *  - message_update:       { type, message: { content:[...] },
+ *  - message_update:       { type, message?: { content:[...] },
  *                           assistantMessageEvent: { type:"text_delta", delta } }
- *    文本增量在 assistantMessageEvent.delta，累计全文在 message.content。
+ *    文本增量在 assistantMessageEvent.delta，累计全文在 message.content（若存在）。
  */
 export function parseProgress(line: string): ParsedProgress | undefined {
   const t = line.trim();
@@ -344,7 +342,7 @@ export function parseProgress(line: string): ParsedProgress | undefined {
   if (type === "tool_execution_end") {
     const tool = String(d.toolName ?? "");
     const result = (d.result ?? "") as unknown;
-    // result 可能是字符串，也可能是 { content:[{type:"text",text}] }（pi 真实形状）
+    // result 可能是字符串，也可能是 { content:[{type:"text",text}] }（omp 真实形状）
     let summary = "";
     if (typeof result === "string") {
       summary = result.trim().slice(0, 60);
@@ -365,7 +363,7 @@ export function parseProgress(line: string): ParsedProgress | undefined {
     const full = contentText((d.message as { content?: unknown } | undefined)?.content);
     const delta =
       ev.type === "text_end" ? String(ev.content ?? "") : String(ev.delta ?? "");
-    // 保留原文（含换行——PiAgent 靠它判断冲刷时机），清洗放到格式化时做
+    // 保留原文（含换行——OmpAgent 靠它判断冲刷时机），清洗放到格式化时做
     const raw = delta.trim() ? delta : full;
     if (raw && raw.trim()) return { kind: "text", text: raw };
     return undefined;
@@ -409,7 +407,7 @@ function extractFinalTextFromEvent(d: Record<string, unknown>): string | undefin
 
 /** 从累计的 stdout 行里取最后一个 assistant 最终文本。
  *
- * 不能把整段 JSONL 当模型输出解析：pi 会在 message_start/message_end 中
+ * 不能把整段 JSONL 当模型输出解析：omp 会在 message_start/message_end 中
  * 回显 user prompt，而 prompt 本身包含 FINAL_RESULT 示例。上游报错且没有
  * assistant 文本时，若回退到 outLines.join("\n")，就会把示例中的
  * “根因 / 相对路径”误当成真实调查结果。 */
@@ -441,15 +439,15 @@ export function extractFinalText(lines: string[]): string {
   }).join("\n").trim();
 }
 
-/** 提取 pi JSONL 中的 provider/model 错误。pi 遇到这类错误时进程仍可能 exit=0。 */
-export function extractPiProviderError(lines: string[]): string | undefined {
+/** 提取 omp JSONL 中的 provider/model 错误。omp 遇到这类错误时进程仍可能 exit=0。 */
+export function extractOmpProviderError(lines: string[]): string | undefined {
   for (let i = lines.length - 1; i >= 0; i--) {
     const line = lines[i].trim();
     if (!line) continue;
     try {
       const event = JSON.parse(line) as Record<string, unknown>;
       if (event.type === "auto_retry_end" && event.success === false) {
-        return String(event.finalError ?? "Pi provider auto-retry failed").trim();
+        return String(event.finalError ?? "OMP provider auto-retry failed").trim();
       }
       if (event.type !== "agent_end") continue;
       const messages = Array.isArray(event.messages) ? event.messages : [];
@@ -459,8 +457,8 @@ export function extractPiProviderError(lines: string[]): string | undefined {
       const error = String(assistant?.errorMessage ?? "").trim();
       const stopReason = String(assistant?.stopReason ?? "").trim().toLowerCase();
       if (error) return error;
-      if (stopReason === "error") return "Pi provider returned stopReason=error";
-      // 只以最后一次 agent_end 为准；前面可能是 Pi 内置自动重试的失败记录。
+      if (stopReason === "error") return "OMP provider returned stopReason=error";
+      // 只以最后一次 agent_end 为准；前面可能是 OMP 内置自动重试的失败记录。
       return undefined;
     } catch {
       // 非 JSON 行不是 provider 事件
@@ -473,7 +471,7 @@ export function extractPiProviderError(lines: string[]): string | undefined {
 // 结构化输出解析
 // ---------------------------------------------------------------------------
 /** 保留可读证据，避免巨大的增量 JSON 挤掉先前轨迹或回显 prompt 示例。 */
-export function piRecoveryTrace(lines: string[]): string {
+export function ompRecoveryTrace(lines: string[]): string {
   const entries: string[] = [];
   let pendingText = "";
   const clip = (value: string) => value.length <= 2400 ? value : `${value.slice(0, 1200)}\n…\n${value.slice(-1200)}`;
@@ -684,7 +682,7 @@ export function formatRetryEvidence(entries: RetryEvidenceEntry[]): string {
 }
 
 // ---------------------------------------------------------------------------
-// pi 适配器
+// OMP 适配器
 // ---------------------------------------------------------------------------
 export interface AgentRunOptions {
   prompt: string;
@@ -699,7 +697,7 @@ export interface AgentRunOptions {
   onProgress?: (msg: string) => void;
   onAudit?: (event: Record<string, unknown>) => void;
   cancelEvent?: CancelEvent;
-  /** pi 内置工具白名单；用于调查/评审阶段强制只读。 */
+  /** omp 内置/扩展工具白名单；用于调查/评审阶段强制只读。 */
   tools?: string[];
   /** 可选模型覆盖，供独立 Reviewer 使用。 */
   model?: string;
@@ -723,58 +721,71 @@ export interface AgentRunOptions {
   completionGraceSeconds?: number;
   /** Agent 发起真实文件写入时立即登记路径，供进程崩溃后的工作区清理归属使用。 */
   onFileWrite?: (path?: string) => void;
-  /** 远程图片/视频 URL；Pi 在 provider 请求层注入，失败时自动降级为普通文本链接。 */
+  /** 远程图片/视频 URL；OMP 在 provider 请求层注入，失败时自动降级为普通文本链接。 */
   media?: AgentMediaInput[];
   /** Default source search scope; absolute paths, not a permission boundary. */
   searchPaths?: string[];
-  /** Pi formatting-only recovery can disable reasoning independently of coding. */
+  /** OMP formatting-only recovery can disable reasoning independently of coding. */
   thinkingLevel?: "off" | "minimal" | "low" | "medium" | "high";
+  /** 是否启用 OMP 原生 LSP（缺省跟随 config.omp.enable_lsp，默认 true；无工具模式自动关闭）。 */
+  enableLsp?: boolean;
+  /** 只读阶段是否开放 OMP `task`（仅限只读 `scout` 子代理，用于并行验证多个候选假设）。 */
+  enableReadOnlySubagents?: boolean;
+  /** OMP 会话目录：提供时用 `--session-dir` 落盘，支持同阶段 `--resume` 复用上下文与 Prompt Cache。 */
+  sessionDir?: string;
+  /** 续跑指定 OMP 会话 ID（需配合 sessionDir）；若续跑未输出即异常退出，自动回退为全新会话重试一次。 */
+  resumeSessionId?: string;
 }
 
 // ---------------------------------------------------------------------------
-// pi models.json 注入（config.yaml 的 pi.provider → ~/.pi/agent/models.json）
+// omp models.yml 注入（config.yaml 的 omp.provider → ~/.omp/agent/models.yml）
 // ---------------------------------------------------------------------------
-const PI_AGENT_DIR = path.join(os.homedir(), ".pi", "agent");
-const PI_MODELS_PATH = path.join(PI_AGENT_DIR, "models.json");
+const OMP_AGENT_DIR = path.join(os.homedir(), ".omp", "agent");
+const OMP_MODELS_PATH = path.join(OMP_AGENT_DIR, "models.yml");
 
-export function effectivePiProviderId(pi: PiConfig): string {
-  return pi.provider?.id?.trim() || "gateway";
+export function effectiveOmpProviderId(omp: OmpConfig): string {
+  return omp.provider?.id?.trim() || "gateway";
 }
 
-/** 有效 `--model` 值（`<provider>/<model_id>`）。未配置 provider / model_id 返回 ""（pi 用默认模型）。
+/** 默认 API Key 环境变量名：优先 OMP_API_KEY；若未设 OMP_API_KEY 且旧环境仍有 PI_API_KEY，则兼容回退。 */
+export function defaultOmpApiKeyEnv(): string {
+  return process.env.PI_API_KEY && !process.env.OMP_API_KEY ? "PI_API_KEY" : "OMP_API_KEY";
+}
+
+/** 有效 `--model` 值（`<provider>/<model_id>`）。未配置 provider / model_id 返回 ""（omp 用默认模型）。
  *  model_id 若已带 "/"（直接写全限定名）则原样返回，否则拼前缀。
  *  注意：model_id 现在是**可选回退**——只配 base_url/api_key、模型全部由 agents.roles.<role>.model
  *  提供时这里返回 ""（不传 --model，由角色配置逐个角色指定），provider 仍会正常注册。 */
-export function effectivePiModel(pi: PiConfig): string {
-  const p = pi.provider;
+export function effectiveOmpModel(omp: OmpConfig): string {
+  const p = omp.provider;
   if (!p?.model_id) return "";
-  return p.model_id.includes("/") ? p.model_id : `${effectivePiProviderId(pi)}/${p.model_id}`;
+  return p.model_id.includes("/") ? p.model_id : `${effectiveOmpProviderId(omp)}/${p.model_id}`;
 }
 
-/** 把 config.yaml 的 pi.provider 段合并写入 ~/.pi/agent/models.json（仅配置了 provider 时）。
- *  - 只覆盖 providers.<id> 这一项，保留用户已配置的其它 provider / 内置 provider。
- *  - apiKey 优先取 p.api_key，否则把 p.api_key_env 写成 `$ENV_VAR`（运行期由 pi 解析，
- *    密钥不落盘）。两者都缺则使用 `$PI_API_KEY`。
+/** 把 config.yaml 的 omp.provider 段合并写入 ~/.omp/agent/models.yml（仅配置了 provider 时）。
+ *  - 只覆盖 providers.<id> 这一项，保留用户已配置的其它 provider（例如 kuro-ai）与内置 provider。
+ *  - apiKey 优先取 p.api_key，否则写环境变量名（不含 `$` 前缀：OMP 的 models.yml 会先把它
+ *    按环境变量名解析，未设置时才回退为字面量）；默认 OMP_API_KEY（兼容已有 PI_API_KEY）。
+ *  - 显式写 `auth: "apiKey"`：OMP 对自定义 anthropic-messages 若省略 auth 会走 OAuth 报文形态。
  *  - models 是**动态收集**的：`p.model_id`（可选回退）+ 所有属于本 provider 的
  *    `agents.roles.<role>.model`。只填 base_url/api_key 也能注册 provider，模型由角色配置提供；
  *    别的 provider 的角色模型不会被误注册进本 provider（见 roleModelIdsForProvider）。
- *  - model_id 的作用收敛为两点：①作为默认模型项（缺失时为有效 `--model` 值）；②收集角色模型时的
- *    裸名归属提示。model_id 与角色模型都可缺省时 models 为空数组——provider 仍会注册
- *    （base_url/api_key 生效），只是没有可用模型，由 pi 报错，编排器在启动告警里已提示。
- *  modelsPath 参数仅测试用；cfg 可选，用于收集角色模型（缺省 = 只注册 pi.provider 默认模型）。 */
-export function ensurePiModels(pi: PiConfig, modelsPath = PI_MODELS_PATH, cfg?: Config): void {
-  const p = pi.provider;
+ *  modelsPath 参数仅测试用；cfg 可选，用于收集角色模型（缺省 = 只注册 omp.provider 默认模型）。 */
+export function ensureOmpModels(omp: OmpConfig, modelsPath = OMP_MODELS_PATH, cfg?: Config): void {
+  const p = omp.provider;
   if (!p?.base_url) return;
-  const providerId = effectivePiProviderId(pi);
-  // 模型集合与 piProviderModelIds / 启动告警逐字同源：model_id（可选回退）在前，
+  const providerId = effectiveOmpProviderId(omp);
+  // 模型集合与 ompProviderModelIds / 启动告警逐字同源：model_id（可选回退）在前，
   // 其后是归属本 provider 的角色模型；跨 provider 的角色模型不会混进来。
-  // 未传 cfg（旧调用方）时按「只有 pi.provider 默认模型」处理，与改造前逐字一致。
-  const modelIds = piProviderModelIds((cfg as Config | undefined) ?? ({ pi } as Config));
+  // 未传 cfg（旧调用方）时按「只有 omp.provider 默认模型」处理，与改造前逐字一致。
+  const modelIds = ompProviderModelIds((cfg as Config | undefined) ?? ({ omp } as Config));
 
-  const apiKey = p.api_key || `$${p.api_key_env || "PI_API_KEY"}`;
+  const api = p.api?.trim() || "anthropic-messages";
+  const apiKey = p.api_key || p.api_key_env || defaultOmpApiKeyEnv();
   const entry: Record<string, unknown> = {
     baseUrl: p.base_url,
-    api: "anthropic-messages",
+    api,
+    auth: "apiKey",
     apiKey,
     models: modelIds.map((modelId) => ({
       id: modelId,
@@ -782,8 +793,7 @@ export function ensurePiModels(pi: PiConfig, modelsPath = PI_MODELS_PATH, cfg?: 
       reasoning: p.reasoning ?? true,
       input: ["text", "image"],
       contextWindow: p.context_window ?? 200000,
-      // Pi 的 anthropic-messages provider 及当前公司网关都要求 max_tokens <= 131072。
-      // 配置过大时网关返回 400，但 pi 进程仍可能 exit=0，因此在请求发出前钳制。
+      // 公司网关要求 max_tokens <= 131072；配置过大时网关返回 400，因此在请求发出前钳制。
       maxTokens: Math.min(Math.max(1, p.max_tokens ?? 32000), 131072),
     })),
   };
@@ -792,36 +802,43 @@ export function ensurePiModels(pi: PiConfig, modelsPath = PI_MODELS_PATH, cfg?: 
   let root: Record<string, unknown> = { providers: {} };
   try {
     if (fs.existsSync(modelsPath)) {
-      const parsed = JSON.parse(fs.readFileSync(modelsPath, "utf-8"));
-      if (parsed && typeof parsed === "object") root = parsed as Record<string, unknown>;
+      const parsed = yaml.load(fs.readFileSync(modelsPath, "utf-8"));
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        root = parsed as Record<string, unknown>;
+      }
     }
   } catch {
     // 原文件损坏/不可解析：从空结构开始
   }
-  const providers = (root.providers && typeof root.providers === "object"
+  const providers = (root.providers && typeof root.providers === "object" && !Array.isArray(root.providers)
     ? root.providers
     : {}) as Record<string, unknown>;
   providers[providerId] = entry;
   root.providers = providers;
   fs.mkdirSync(path.dirname(modelsPath), { recursive: true });
-  fs.writeFileSync(modelsPath, JSON.stringify(root, null, 2) + "\n");
+  fs.writeFileSync(modelsPath, yaml.dump(root, { noRefs: true, lineWidth: -1 }));
 }
 
-export type PiRunOptions = AgentRunOptions;
+/** 规范化传给 `omp --tools` 的工具列表：OMP 没有 `ls` 工具（`read` 本身支持列目录），
+ *  若把 `ls` 传给 `--tools`，OMP 会直接报 Unknown tool 退出。 */
+function normalizeOmpTools(tools: string[]): string[] {
+  return [...new Set(tools.map((tool) => tool.trim()).filter((tool) => tool && tool !== "ls"))];
+}
 
-export class PiAgent {
-  readonly name = "pi" as const;
+export type OmpRunOptions = AgentRunOptions;
+
+export class OmpAgent {
+  readonly name = "omp" as const;
   constructor(private config: Config) {}
 
-  /** 解析要传给 pi `--skill` 的目录（绝对路径，仅仓库里实际存在的）。
+  /** 解析要挂载到 OMP `skills.customDirectories` 的目录（绝对路径，仅仓库里实际存在的）。
    *  默认尝试团队共享的 .agents/skills 与 .agent/skills（同事两种拼法都有）；
-   *  config.yaml pi.skill_dirs 可覆盖。指向 skills 子目录而非 .agents 根——
-   *  pi 会把根下散置的 .md 也当 skill 加载（如 DSH 风格仓库的 notes/README）。 */
-  private skillDirs(repoDir: string): string[] {
-    const configured =
-      this.config.pi.skill_dirs && this.config.pi.skill_dirs.length
-        ? this.config.pi.skill_dirs
-        : [".agents/skills", ".agent/skills"];
+   *  config.yaml omp.skill_dirs 可覆盖。 */
+  private skillDirs(repoDir: string): { dirs: string[]; explicit: boolean } {
+    const explicit = Boolean(this.config.omp.skill_dirs && this.config.omp.skill_dirs.length);
+    const configured = explicit
+      ? this.config.omp.skill_dirs!
+      : [".agents/skills", ".agent/skills"];
     const out: string[] = [];
     for (const dir of configured) {
       const abs = path.isAbsolute(dir) ? dir : path.resolve(repoDir, dir);
@@ -831,25 +848,14 @@ export class PiAgent {
         // 无法访问则跳过（不阻断 spawn）
       }
     }
-    return out;
+    return { dirs: out, explicit };
   }
 
-  private mcpProxyExtensionPath(): string | undefined {
+  private extensionPath(baseName: string): string | undefined {
     const here = path.dirname(fileURLToPath(import.meta.url));
     for (const candidate of [
-      path.join(here, "piExtensions", "mcpProxy.js"),
-      path.join(here, "piExtensions", "mcpProxy.ts"),
-    ]) {
-      if (fs.existsSync(candidate)) return candidate;
-    }
-    return undefined;
-  }
-
-  private mediaUrlExtensionPath(): string | undefined {
-    const here = path.dirname(fileURLToPath(import.meta.url));
-    for (const candidate of [
-      path.join(here, "piExtensions", "mediaUrl.js"),
-      path.join(here, "piExtensions", "mediaUrl.ts"),
+      path.join(here, "ompExtensions", `${baseName}.js`),
+      path.join(here, "ompExtensions", `${baseName}.ts`),
     ]) {
       if (fs.existsSync(candidate)) return candidate;
     }
@@ -857,18 +863,18 @@ export class PiAgent {
   }
 
   async run(opts: AgentRunOptions): Promise<AgentResult> {
-    const audit = new PiAudit(), auditStarted=Date.now();
+    const audit = new OmpAudit(), auditStarted = Date.now();
     // 本次调用的本地关联 ID：所有进度/错误/结束行都带同一标签，便于区分延迟到达的旧调用输出。
-    const callId = newPiCallId();
-    const tag = piCallTag(callId);
+    const callId = newOmpCallId();
+    const tag = `[${callId}]`;
     /** 统一进度出口：只附加本次调用标签，不改变原有异常传播语义。 */
     const say = (msg: string) => opts.onProgress?.(`${tag} ${msg}`);
-    // 集中解析角色：显式传参 > agents.roles.<role> 配置 > 全局默认（pi.provider 模型 / agent_timeout_s）。
+    // 集中解析角色：显式传参 > agents.roles.<role> 配置 > 全局默认（omp.provider 模型 / agent_timeout_s）。
     // 未指定角色时 model/timeout 的取值与改造前逐字一致。
     const role = opts.role ?? opts.agentRole ?? null;
     const model = opts.model?.trim()
       || (role ? agentRoleModel(this.config, role) : "")
-      || effectivePiModel(this.config.pi);
+      || effectiveOmpModel(this.config.omp);
     const timeoutS = opts.timeoutS
       ?? (role ? agentRoleTimeoutS(this.config, role, this.config.agent_timeout_s) : this.config.agent_timeout_s);
     // 审计只落角色、模型、时限、工具与 prompt 哈希，绝不把 prompt 明文写进日志。
@@ -878,21 +884,20 @@ export class PiAgent {
       prompt_hash: evidenceHash(opts.prompt), model, timeout_s: timeoutS,
       tools: opts.tools ?? null, sandbox: opts.sandboxMode ?? "workspace-write",
     });
-    // config.yaml 配置了 pi.provider 时，先合并写入 models.json（失败不阻断 spawn，pi 自带报错）。
+    // config.yaml 配置了 omp.provider 时，先合并写入 ~/.omp/agent/models.yml（失败不阻断 spawn，omp 自带报错）。
     // 传入完整 config：models 列表要动态收集属于本 provider 的 agents.roles.<role>.model。
     try {
-      ensurePiModels(this.config.pi, PI_MODELS_PATH, this.config);
+      ensureOmpModels(this.config.omp, OMP_MODELS_PATH, this.config);
     } catch (exc) {
       const msg = (exc as Error).message;
-      say(`[警告] 写入 pi models.json 失败（已忽略）: ${msg}`);
+      say(`[警告] 写入 omp models.yml 失败（已忽略）: ${msg}`);
     }
 
     if (opts.additionalDirs?.length) {
       say(
-        "[警告] Pi 通过提示词获知附加目录，目录访问范围不受操作系统沙箱隔离",
+        `OMP: 已通过 --add-dir 挂载 ${opts.additionalDirs.length} 个附加目录（目录访问范围不受操作系统沙箱隔离）`,
       );
     }
-
     const selectedMcpServers = opts.mcpServers ?? opts.requiredMcpServers;
     const requestedMcpServers = selectedMcpServers === undefined
       ? undefined
@@ -922,104 +927,150 @@ export class PiAgent {
 
     // ---- Windows 多行参数传递修复 ----
     // spawn 走 shell:true（cmd.exe）时，含换行的 argv 会被 cmd 按换行拆成多个参数：
-    // 多行 prompt 到 pi 手里变成碎片消息（只收到第一行被拆开的几段），丢失全部 Bug 信息
-    // （表现为 Agent 无头绪乱转 / 零输出 / 跑满超时）。
-    // 因此 Windows 上把 prompt 写入临时文件，用 pi 的 @file 语法传引用：参数本身无换行，
+    // 多行 prompt 到 omp 手里变成碎片消息（只收到第一行被拆开的几段），丢失全部 Bug 信息。
+    // 因此 Windows 上把 prompt 写入临时文件，用 omp 的 @file 语法传引用：参数本身无换行，
     // cmd 不会再拆；同时彻底规避 cmd 8191 字符命令行长度上限。POSIX execve 无此问题，直接传参。
     const media = [...new Map((opts.media ?? []).map((item) => [`${item.kind}\0${item.url}`, item])).values()];
     const mediaText = mediaLinksPrompt(media);
     const effectivePrompt = mediaText ? `${opts.prompt}\n\n${mediaText}` : opts.prompt;
     let promptArg = effectivePrompt;
-    let promptTmpDir: string | undefined;
+    let tmpDir: string | undefined;
+    const ensureTmpDir = (): string => {
+      tmpDir ??= fs.mkdtempSync(path.join(os.tmpdir(), "omp-run-"));
+      return tmpDir;
+    };
     if (process.platform === "win32") {
-      promptTmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-prompt-"));
-      const promptFile = path.join(promptTmpDir, "prompt.md");
+      const promptFile = path.join(ensureTmpDir(), "prompt.md");
       fs.writeFileSync(promptFile, effectivePrompt, "utf-8");
       promptArg = `@${promptFile}`;
     }
 
-    const args = ["--print", "--mode", "json", promptArg];
-    // --print 必须加：缺了它会进交互模式，pi 挂在等输入 → 零输出、永不退出，
-    // 表现为「处理中无进度 + 每次跑满 agent_timeout 超时」。--mode json 不隐含非交互。
-    // 另一个挂起点是 spawn 的 stdin（见下方 stdio: ["ignore","pipe","pipe"]）：
-    // 二者缺一都会让 pi 永远等输入，二者同时满足才能让 --print 真正执行。
-    // 模型覆盖：由 provider 构造 `--model <provider>/<model_id>`；未配置则不传（pi 用默认模型）。
-    // 取值已在调用开始时按「显式 > 角色配置 > provider 默认」解析完成。
+    const noTools = opts.tools !== undefined && opts.tools.length === 0;
+    const useLsp = !noTools && (opts.enableLsp ?? (this.config.omp.enable_lsp ?? true));
+    const useReadOnlySubagents = !noTools
+      && opts.sandboxMode === "read-only"
+      && (opts.enableReadOnlySubagents ?? false);
+
+    // OMP headless 参数：--print + --mode json 走 JSONL 事件流；禁用自动标题、PTY 和用户全局扩展
+    // 自动发现（显式 --extension 仍加载），并设置 yolo 审批避免无头阻塞。
+    const args = [
+      "--print", "--mode", "json",
+      "--no-title", "--no-pty", "--no-extensions", "--approval-mode", "yolo",
+    ];
+    if (opts.sessionDir) {
+      fs.mkdirSync(opts.sessionDir, { recursive: true });
+      args.push("--session-dir", opts.sessionDir);
+      if (opts.resumeSessionId) args.push("--resume", opts.resumeSessionId);
+    } else {
+      args.push("--no-session");
+    }
+    if (!useLsp) args.push("--no-lsp");
+    args.push(promptArg);
     if (model) args.push("--model", model);
     if (opts.thinkingLevel) args.push("--thinking", opts.thinkingLevel);
-    const activeTools = opts.tools?.length
-      ? [...opts.tools, ...(opts.tools.includes("grep") ? ["lookup_symbol", "find_references", "find_related_implementations"] : []), ...piReadOnlyMcpTools(mcpServers)]
-      : undefined;
-    if (opts.tools?.length === 0) args.push("--no-tools");
-    else if (activeTools?.length) args.push("--tools", [...new Set(activeTools)].join(","));
-    if (opts.tools === undefined || opts.tools.some((tool) => tool === "grep" || tool === "find")) {
-      const here = path.dirname(fileURLToPath(import.meta.url));
-      const extension = ["scopedSearch.js", "scopedSearch.ts"]
-        .map((file) => path.join(here, "piExtensions", file)).find((file) => fs.existsSync(file));
-      if (!extension) throw new AgentRuntimeError("未找到 Pi 搜索扩展构建产物");
-      args.push("--extension", extension);
+    for (const dir of opts.additionalDirs ?? []) {
+      if (dir.trim()) args.push("--add-dir", dir);
     }
-    // 团队共享 skill 目录：pi 只认 <cwd>/.pi/skills，团队仓库里大家放的是 .agent(s)/skills，
-    // 用 --skill <目录>（可重复）挂载进去。只传仓库里实际存在的目录（相对路径按仓库根解析）。
-    for (const dir of this.skillDirs(opts.repoDir)) {
-      args.push("--skill", dir);
+
+    // 按需生成临时 `--config` overlay：注入 skill 目录或只读子代理隔离策略（仅允许只读 scout）。
+    const { dirs: skillDirs, explicit: explicitSkillDirs } = this.skillDirs(opts.repoDir);
+    const overlay: Record<string, unknown> = {};
+    if (explicitSkillDirs || skillDirs.length) {
+      const skillsOverlay: Record<string, unknown> = { customDirectories: skillDirs };
+      if (explicitSkillDirs) {
+        skillsOverlay.enableAgentsProject = false;
+        skillsOverlay.enablePiProject = false;
+      }
+      overlay.skills = skillsOverlay;
     }
-    if (mcpServers.length) {
-      const extension = this.mcpProxyExtensionPath();
-      if (!extension) throw new AgentRuntimeError("未找到 Pi MCP 代理扩展构建产物");
-      args.push("--extension", extension);
+    if (useReadOnlySubagents) {
+      overlay.task = {
+        // 禁用所有带写权限或非调研类内置子代理，确保只读调查阶段仅能派发只读 scout。
+        disabledAgents: ["task", "sonic", "reviewer", "security-reviewer"],
+        maxRecursionDepth: 1,
+      };
+      // print 模式下关闭异步后台子代理，确保所有 scout 完成后再返回最终结果。
+      overlay.async = { enabled: false };
     }
-    if (media.length) {
-      const extension = this.mediaUrlExtensionPath();
-      if (!extension) throw new AgentRuntimeError("未找到 Pi 多媒体 URL 注入扩展构建产物");
-      args.push("--extension", extension);
+    if (Object.keys(overlay).length) {
+      const overlayPath = path.join(ensureTmpDir(), "config.yml");
+      fs.writeFileSync(overlayPath, yaml.dump(overlay, { noRefs: true }), "utf-8");
+      args.push("--config", overlayPath);
+    }
+
+    const normalizedTools = opts.tools ? normalizeOmpTools(opts.tools) : undefined;
+    if (noTools) {
+      // OMP 禁止 --no-tools 与 --extension 联用；无工具模式只传 --no-tools，不挂任何扩展。
+      args.push("--no-tools");
+    } else {
+      const activeTools = normalizedTools?.length
+        ? [
+            ...(useLsp ? normalizedTools : normalizedTools.filter((tool) => tool !== "lsp")),
+            ...(useReadOnlySubagents ? ["task"] : []),
+            ...(normalizedTools.includes("grep") ? ["lookup_symbol", "find_references", "find_related_implementations"] : []),
+            ...ompReadOnlyMcpTools(mcpServers),
+          ]
+        : undefined;
+      if (activeTools?.length) args.push("--tools", [...new Set(activeTools)].join(","));
+      if (opts.tools === undefined || normalizedTools?.some((tool) => tool === "grep" || tool === "find")) {
+        const extension = this.extensionPath("scopedSearch");
+        if (!extension) throw new AgentRuntimeError("未找到 OMP 搜索扩展构建产物");
+        args.push("--extension", extension);
+      }
+      if (mcpServers.length) {
+        const extension = this.extensionPath("mcpProxy");
+        if (!extension) throw new AgentRuntimeError("未找到 OMP MCP 代理扩展构建产物");
+        args.push("--extension", extension);
+      }
+      if (media.length) {
+        const extension = this.extensionPath("mediaUrl");
+        if (!extension) throw new AgentRuntimeError("未找到 OMP 多媒体 URL 注入扩展构建产物");
+        args.push("--extension", extension);
+      }
     }
 
     // 角色可见性单独一行：未指定角色时不产生任何额外输出，原有进度行保持逐字不变。
     // 只写角色名与用途，不落 prompt 明文。
-    if (role) say(`Pi: 角色 role=${role}（${AGENT_ROLE_PURPOSE[role]}）`);
+    if (role) say(`OMP: 角色 role=${role}（${AGENT_ROLE_PURPOSE[role]}）`);
     say(
-      `Pi: 准备调用模型 ${model || "(Pi 默认模型)"}（sandbox=${opts.sandboxMode ?? "workspace-write"}，timeout=${timeoutS}s）`,
+      `OMP: 准备调用模型 ${model || "(OMP 默认模型)"}（sandbox=${opts.sandboxMode ?? "workspace-write"}，timeout=${timeoutS}s）`,
     );
-    if (mcpServers.length) {
+    if (mcpServers.length && !noTools) {
       say(
-        `MCP: Pi 配置已注入 ${mcpServers.length} 个服务：${mcpServers.map((server) => server.name).join(", ")}`,
+        `MCP: OMP 配置已注入 ${mcpServers.length} 个服务：${mcpServers.map((server) => server.name).join(", ")}`,
       );
     }
 
     const isWin = process.platform === "win32";
     let proc: ChildProcess;
     try {
-      proc = spawn("pi", args, {
+      proc = spawn("omp", args, {
         cwd: opts.repoDir,
         // 注入 config.p4 的 P4 环境变量（P4PORT/P4CLIENT/P4USER/P4PASSWD）。
-        // 与 worker 的 P4Client 一致，否则 pi 落笔的 p4 edit 在默认 client 里，
+        // 与 worker 的 P4Client 一致，否则 omp 落笔的 p4 edit 在默认 client 里，
         // 编排器 reconcile 后 opened 仍空 → 「修复失败：Agent 未打开任何文件」。
         env: {
           ...process.env,
           TAPD_BUGFIX_SEARCH_PATHS: JSON.stringify(opts.searchPaths ?? defaultSearchPaths(opts.repoDir)),
           ...p4EnvFromConfig(this.config.p4),
-          ...(mcpServers.length
+          ...(mcpServers.length && !noTools
             ? { TAPD_BUGFIX_MCP_SERVERS: JSON.stringify(mcpServers) }
             : {}),
-          ...(media.length
+          ...(media.length && !noTools
             ? { TAPD_BUGFIX_MEDIA_INPUTS: JSON.stringify(media) }
             : {}),
         },
-        shell: isWin, // Windows: cmd.exe 解析，才能执行 .cmd shim（npm 全局装的 pi.cmd）
+        shell: isWin, // Windows: 兼容 omp.exe 与测试用 omp.cmd shim
         windowsHide: true,
-        // 必须把 stdin 设为 ignore：spawn 默认 stdin 是 pipe 且无人关闭 → pi 的
-        // readPipedStdin() 在非 TTY stdin 下会读完整个 stdin 等 'end' 事件，永不触发
-        // → 挂在首响应之前、零输出、跑满 agent_timeout。ignore 让 pi 立即读到 EOF，
-        // stdout/stderr 保持 pipe 供 JSONL 事件流解析。
+        // 必须把 stdin 设为 ignore：非 TTY stdin 未关闭会让 omp 一直等待 stdin EOF。
         stdio: ["ignore", "pipe", "pipe"],
       });
     } catch (exc) {
-      throw new AgentRuntimeError(`无法执行 pi: ${(exc as Error).message}`);
+      throw new AgentRuntimeError(`无法执行 omp: ${(exc as Error).message}`);
     }
 
     const outLines: string[] = [];
-    const activity = new PiActivity();
+    const activity = new OmpActivity();
     let lastActivityReport = Date.now();
     const errChunks: string[] = [];
     let stderrBuf = "";
@@ -1029,17 +1080,17 @@ export class PiAgent {
       stderrBuf = final ? "" : tail;
       for (const line of parts) {
         const text = line.trim();
-        if (text) say(`Pi stderr: ${text.slice(0, 500)}`);
+        if (text) say(`OMP stderr: ${text.slice(0, 500)}`);
       }
-      if (final && tail.trim()) say(`Pi stderr: ${tail.trim().slice(0, 500)}`);
+      if (final && tail.trim()) say(`OMP stderr: ${tail.trim().slice(0, 500)}`);
     };
     // spawn 事件：只有真正启动成功才会触发（失败走 'error'）。Windows 上 shell:true，
-    // 因此 pid 是 cmd.exe 外壳进程，不是 pi 的 Node 进程——只声明事实，不冒充 pi PID。
+    // 因此 pid 是 cmd.exe 外壳进程，不是 omp 进程——只声明事实，不冒充 omp PID。
     proc.on("spawn", () => {
       const pid = proc.pid;
       say(
-        `Pi: 已启动子进程 pid=${pid ?? "未知"}（距调用开始=${Date.now() - auditStarted}ms`
-        + `${isWin ? "；Windows 下为 cmd.exe 外壳 PID，非 pi Node 进程 PID" : ""}）`,
+        `OMP: 已启动子进程 pid=${pid ?? "未知"}（距调用开始=${Date.now() - auditStarted}ms`
+        + `${isWin ? "；Windows 下为 cmd.exe 外壳 PID，非 omp 进程 PID" : ""}）`,
       );
     });
     proc.stderr?.on("data", (d: Buffer) => {
@@ -1074,17 +1125,21 @@ export class PiAgent {
       textBuf = "";
       if (t) rememberProgress(`Agent: ${t.slice(-500)}`);
     };
+    let capturedSessionId: string | undefined = opts.resumeSessionId;
     const onLine = (line: string) => {
       outLines.push(line);
       let firstEventType: string | undefined;
       try {
         const event = JSON.parse(line) as Record<string, unknown>;
-        // null / 基础类型 / 数组不是 pi 事件：按非事件行忽略，不计入事件数也不做首事件记录。
+        // null / 基础类型 / 数组不是 omp 事件：按非事件行忽略，不计入事件数也不做首事件记录。
         if (!event || typeof event !== "object" || Array.isArray(event)) return;
+        if (event.type === "session" && typeof event.id === "string" && event.id.trim()) {
+          capturedSessionId = event.id.trim();
+        }
         // 首个成功解析的 JSON 事件：只记录 type（不输出 JSON 内容或事件 payload）。
         if (!firstEventLogged) {
           firstEventLogged = true;
-          firstEventType = piEventTypeLabel(event.type);
+          firstEventType = ompEventTypeLabel(event.type);
         }
         activity.observe(event);
         audit.observe(event);
@@ -1101,8 +1156,9 @@ export class PiAgent {
         if (error instanceof AgentInvestigationLimitError) {
           guardFailure = new AgentInvestigationLimitError(
             error.message,
-            piRecoveryTrace(outLines),
+            ompRecoveryTrace(outLines),
             writeProgressGuard.hasWritten,
+            capturedSessionId,
           );
           killProcessTree(proc);
           return;
@@ -1110,7 +1166,7 @@ export class PiAgent {
         // 非 JSON 行由后续进度解析自然忽略。
       }
       if (firstEventType !== undefined) {
-        say(`Pi 首个事件: type=${firstEventType}（距调用开始=${Date.now() - auditStarted}ms）`);
+        say(`OMP 首个事件: type=${firstEventType}（距调用开始=${Date.now() - auditStarted}ms）`);
       }
       if (!opts.onProgress) return;
       try {
@@ -1141,7 +1197,7 @@ export class PiAgent {
         if (opts.cancelEvent?.cancelled) {
           killProcessTree(proc);
           clearInterval(watchdog);
-          reject(new AgentCancelledError("Agent 调用被人工取消: pi"));
+          reject(new AgentCancelledError("Agent 调用被人工取消: omp"));
           return;
         }
         if (proc.exitCode !== null) {
@@ -1151,7 +1207,7 @@ export class PiAgent {
         const now = Date.now();
         if (now - lastActivityReport >= 30000) {
           lastActivityReport = now;
-          say(`Pi 状态: ${activity.summary(now)}`);
+          say(`OMP 状态: ${activity.summary(now)}`);
         }
         const outputStillProgressing = completionGraceMs > 0
           && now - lastProgressAt <= 10_000
@@ -1160,9 +1216,10 @@ export class PiAgent {
           killProcessTree(proc);
           clearInterval(watchdog);
           reject(new AgentTimeoutError(
-            `Agent 调用超时(${timeoutS}s): pi；${activity.summary(now)}`,
-            piRecoveryTrace(outLines),
+            `Agent 调用超时(${timeoutS}s): omp；${activity.summary(now)}`,
+            ompRecoveryTrace(outLines),
             writeProgressGuard.hasWritten,
+            capturedSessionId,
           ));
           return;
         }
@@ -1171,26 +1228,27 @@ export class PiAgent {
           clearInterval(watchdog);
           reject(new AgentInvestigationLimitError(
             `实施阶段 ${opts.maxSecondsBeforeWrite}s 内仍未产生文件写入，已停止无效停滞`,
-            piRecoveryTrace(outLines),
+            ompRecoveryTrace(outLines),
             false,
+            capturedSessionId,
           ));
         }
       }, 200);
       proc.on("error", (err) => {
         clearInterval(watchdog);
-        say(`Pi: 启动异常 · ${err.message}`);
-        reject(new AgentRuntimeError(`无法执行 pi: ${err.message}`));
+        say(`OMP: 启动异常 · ${err.message}`);
+        reject(new AgentRuntimeError(`无法执行 omp: ${err.message}`));
       });
       proc.on("close", (code) => {
         clearInterval(watchdog);
         flushStderr(true);
         if (guardFailure) {
-          say(`Pi: ${guardFailure.message}`);
+          say(`OMP: ${guardFailure.message}`);
           reject(guardFailure);
           return;
         }
         if (opts.cancelEvent?.cancelled) {
-          reject(new AgentCancelledError("Agent 调用被人工取消: pi"));
+          reject(new AgentCancelledError("Agent 调用被人工取消: omp"));
           return;
         }
         try {
@@ -1200,17 +1258,18 @@ export class PiAgent {
           // ignore
         }
         const finalText = extractFinalText(outLines);
-        const providerError = extractPiProviderError(outLines);
-        // pi 在 provider 连接/协议错误时仍可能以 0 退出。此时必须以事件
+        const providerError = extractOmpProviderError(outLines);
+        // omp 在 provider 连接/协议错误时仍可能以 0 退出。此时必须以事件
         // 中的错误为准，且只解析 assistant 文本，绝不从 user prompt 回显取 JSON。
         const effectiveExitCode = providerError && (code ?? 0) === 0 ? 1 : (code ?? -1);
         const ar = resultFromOutput(finalText, effectiveExitCode);
+        if (capturedSessionId) ar.session_id = capturedSessionId;
         ar.log = [
           errChunks.join("").slice(-1000),
-          providerError ? `Pi provider error: ${providerError}` : "",
+          providerError ? `OMP provider error: ${providerError}` : "",
           finalText.slice(-2500),
         ].filter(Boolean).join("\n").trim();
-        say(`Pi: 进程结束（exit=${code ?? -1}）`);
+        say(`OMP: 进程结束（exit=${code ?? -1}）`);
         resolve(ar);
       });
     });
@@ -1220,25 +1279,29 @@ export class PiAgent {
       completed = await result;
     } finally {
       opts.onAudit?.({ kind: "agent_usage", call_id: callId, role, ...audit.result(), elapsed_seconds: (Date.now()-auditStarted)/1000 });
-      // 清理 Windows 临时 prompt 文件
-      if (promptTmpDir) {
+      // 清理临时 prompt / overlay config 文件
+      if (tmpDir) {
         try {
-          fs.rmSync(promptTmpDir, { recursive: true, force: true });
+          fs.rmSync(tmpDir, { recursive: true, force: true });
         } catch {
           // 清理失败不影响主流程
         }
       }
     }
+    if (!completed.ok && opts.resumeSessionId && audit.result().assistant_messages === 0 && audit.result().tool_calls === 0) {
+      say(`OMP: 续跑会话 ${opts.resumeSessionId} 失败，自动回退为全新会话重试`);
+      return this.run({ ...opts, resumeSessionId: undefined });
+    }
     if (!completed.ok && media.length && isMediaCapabilityError(completed.log)) {
-      say("Pi: 当前接口拒绝或无法抓取多媒体 URL，自动降级为普通链接重试（下一次调用使用新的关联 ID）");
+      say("OMP: 当前接口拒绝或无法抓取多媒体 URL，自动降级为普通链接重试（下一次调用使用新的关联 ID）");
       return this.run({ ...opts, media: undefined, prompt: effectivePrompt });
     }
-    if (!completed.ok && completed.log.includes("Pi provider error:")) {
+    if (!completed.ok && completed.log.includes("OMP provider error:")) {
       // 只把 provider 错误那一行交给分类器：completed.log 还含助手输出，可能提到
       // “额度/权限/工作区”等词，整段匹配会造成误判。
       const providerLine = completed.log
         .split("\n")
-        .find((line) => line.includes("Pi provider error:")) ?? completed.log;
+        .find((line) => line.includes("OMP provider error:")) ?? completed.log;
       throw new ProviderUnavailableError(
         providerLine.trim(),
         classifyProviderFailure(providerLine),

@@ -9,7 +9,7 @@
  */
 
 import { loadConfig, priorityRank, validateConfig, webToken } from "./config.js";
-import { effectivePiModel } from "./agent.js";
+import { effectiveOmpModel } from "./agent.js";
 import { agentRoleModelSummary } from "./agentRoles.js";
 import { enabledMcpServerNames } from "./mcpServers.js";
 import { DEFAULT_DB_PATH, StateStore } from "./state.js";
@@ -69,12 +69,12 @@ function parseArgs(argv: string[]): CliArgs {
 function make(configPath: string, dbPath: string): { config: ReturnType<typeof loadConfig>; store: StateStore; worker: Worker } {
   const config = loadConfig(configPath);
   for (const problem of validateConfig(config)) console.log(`[配置警告] ${problem}`);
-  const model = effectivePiModel(config.pi) || "(Pi 默认模型)";
+  const model = effectiveOmpModel(config.omp) || "(OMP 默认模型)";
   const mcpNames = enabledMcpServerNames(config.mcp_servers);
   // 口径：这只是「没配 agents.roles.<role>.model 的角色会回落到哪个模型」，
   // 不是「本次任务实际会调用的模型」——实际调用以审计 agent_input 为准（任务详情可见）。
-  console.log(`[启动] Agent backend=pi, 默认回退模型=${model}`);
-  const roleModels = agentRoleModelSummary(config, effectivePiModel(config.pi))
+  console.log(`[启动] Agent backend=omp, 默认回退模型=${model}`);
+  const roleModels = agentRoleModelSummary(config, effectiveOmpModel(config.omp))
     .filter((entry) => entry.configured)
     .map((entry) => `${entry.role}=${entry.effective_model || "(空=沿用默认回退模型)"}`
       + `${entry.uses_default_model ? "(回退)" : ""}`

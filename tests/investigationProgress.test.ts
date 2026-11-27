@@ -1,8 +1,8 @@
 import { describe, expect, it } from "vitest";
 import { captureInvestigationProgress, compactInvestigationTrace } from "../src/investigationProgress.js";
 import { buildInvestigationContinuationPrompt, buildInvestigationTimeoutRecoveryPrompt, parseInvestigation } from "../src/repairWorkflow.js";
-import { piRecoveryTrace } from "../src/agent.js";
-import { PiActivity } from "../src/piActivity.js";
+import { ompRecoveryTrace } from "../src/agent.js";
+import { OmpActivity } from "../src/ompActivity.js";
 
 describe("investigation continuity", () => {
   it("retains original tool evidence when a formatter returns incomplete findings", () => {
@@ -67,7 +67,7 @@ describe("investigation continuity", () => {
   });
 
   it("retains unfinished text deltas on timeout without recording reasoning or prompt examples", () => {
-    const trace = piRecoveryTrace([
+    const trace = ompRecoveryTrace([
       { type: "message_start", message: { role: "assistant" } },
       { type: "message_update", assistantMessageEvent: { type: "thinking_delta", delta: "PRIVATE_REASONING" } },
       { type: "message_update", assistantMessageEvent: { type: "text_delta", delta: "已读 Map.ts；待核查 OnClick" } },
@@ -77,12 +77,12 @@ describe("investigation continuity", () => {
   });
 });
 
-describe("Pi stream diagnostics", () => {
+describe("OMP stream diagnostics", () => {
   it("distinguishes waiting, reasoning and tool execution with metadata only", () => {
-    const activity = new PiActivity(0);
+    const activity = new OmpActivity(0);
     expect(activity.summary(30000)).toContain("首个响应=未收到");
-    // 首个事件之前不得声称已在等模型响应：pi 是否发出请求尚未确认
-    expect(activity.summary(30000)).toContain("等待 Pi 首个事件（模型请求是否发出尚未确认）");
+    // 首个事件之前不得声称已在等模型响应：omp 是否发出请求尚未确认
+    expect(activity.summary(30000)).toContain("等待 OMP 首个事件（模型请求是否发出尚未确认）");
     expect(activity.summary(30000)).toContain("已解析事件=0");
     activity.observe({ type: "message_update", assistantMessageEvent: { type: "thinking_delta", delta: "secret" } }, 35000);
     expect(activity.summary(40000)).toContain("模型推理中；首个响应=35s");
@@ -96,12 +96,12 @@ describe("Pi stream diagnostics", () => {
   });
 
   it("非 turn_start 的首个事件后不再停留在「等待首个事件」，且不声称请求已发出", () => {
-    const activity = new PiActivity(0);
-    // session / agent_start / 未知类型：只能确认 pi 有输出，不能确认模型请求已发出
+    const activity = new OmpActivity(0);
+    // session / agent_start / 未知类型：只能确认 omp 有输出，不能确认模型请求已发出
     activity.observe({ type: "session", id: "s1" }, 1000);
     const afterSession = activity.summary(1000);
-    expect(afterSession).toContain("Pi 已输出事件，等待模型响应（请求是否已发出未确认）");
-    expect(afterSession).not.toContain("等待 Pi 首个事件");
+    expect(afterSession).toContain("OMP 已输出事件，等待模型响应（请求是否已发出未确认）");
+    expect(afterSession).not.toContain("等待 OMP 首个事件");
     expect(afterSession).toContain("已解析事件=1");
     expect(afterSession).toContain("首个响应=未收到");
     expect(activity.parsedEvents).toBe(1);

@@ -31,8 +31,8 @@ git clone <本仓库> && cd TapdBugFixAgent
 # 1. 装依赖（Node ≥ 22.19）
 npm install
 
-# 2. 装 Pi 编码 Agent
-npm install -g @earendil-works/pi-coding-agent@0.85.1
+# 2. 装 OMP 编码 Agent（确保 `omp` 在 PATH 中）
+# 参考 oh-my-pi 安装方式，或确认 `omp --version` 可用
 
 # 3. 生成配置
 cp config.example.yaml config.yaml
@@ -52,23 +52,23 @@ npm start -- serve
 
 | 依赖 | 说明 |
 |---|---|
-| Node.js ≥ 22.19 | 运行本体、Pi 0.85.1 与 Tapd MCP（官方包已锁定为项目依赖，stdio 模式经 `npx --no-install` 启动） |
-| 编码 Agent | 全局安装 `@earendil-works/pi-coding-agent@0.85.1` |
+| Node.js ≥ 22.19 | 运行本体与 Tapd MCP（官方包已锁定为项目依赖，stdio 模式经 `npx --no-install` 启动） |
+| 编码 Agent | 全局安装 `omp`（oh-my-pi CLI，确保 `omp --version` 在 PATH 中可用） |
 | p4 命令行 | 在 PATH 中；为 Agent 建一个**专用 client workspace**（如 `tapd-agent_<你>`），别与日常开发共用 |
 | Tapd 凭据 | **个人访问令牌**（推荐，个人设置 → 个人访问令牌 创建）或 API 账号 |
 | Unreal MCP（可选） | 目标仓库包含 `Plugins/UnrealMCP`；Unreal Editor 已加载插件并启动桥接；本机 Python 可启动两个 MCP server |
 
-Pi 直接连接模型网关，在 `config.yaml` 填写地址、API Key 和模型名称即可：
+OMP 直接连接模型网关，在 `config.yaml` 填写地址、API Key 和模型名称即可：
 
 ```yaml
-pi:
+omp:
   provider:
     base_url: "https://gateway.example.com"
     api_key: "你的 API Key"
     model_id: "网关支持的模型名称"
 ```
 
-provider 名称默认 `gateway`，认证默认使用 `Authorization: Bearer`，请求使用 Anthropic Messages 协议，网关需支持该协议。模型注册由项目自动完成：只要填了 `base_url`（`api_key` 走 `api_key` 或 `PI_API_KEY`），provider 就会被注册进 `~/.pi/agent/models.json`。
+provider 名称默认 `gateway`，认证默认使用 `Authorization: Bearer`（`auth: apiKey`），默认请求协议为 `anthropic-messages`（也支持通过 `api` 配置 `openai-completions` 等）。模型注册由项目自动完成：只要填了 `base_url`（`api_key` 走 `api_key` 或 `OMP_API_KEY` / 兼容 `PI_API_KEY`），provider 就会被合并写入 `~/.omp/agent/models.yml`。
 
 `models` 列表是**动态收集**的：`model_id`（可选回退）+ 所有属于该 provider 的 `agents.roles.<role>.model`。因此有两种等价写法——只写 `model_id`（所有角色沿用同一个模型），或者不写 `model_id`、把每个角色的模型写进 `agents.roles`（例如 Reviewer 用独立模型）。带 `<别的 provider>/` 前缀的角色模型**不会**被注册进本 provider；裸模型名会自动补 `gateway/` 前缀。两者都缺时会有一条启动告警说明「provider 已注册但没有可用模型」，不会阻断启动。
 
@@ -104,12 +104,12 @@ p4:
   password: "..."
 ```
 
-Pi 模型、Web token、Tapd 数据源等配置见 `config.example.yaml` 内注释。调查、修复和独立评审统一使用 Pi；所有角色只认一个模型入口——`agents.roles.<role>.model`（未配置 = `pi.provider` 默认模型），Reviewer 需要独立模型时配 `agents.roles.review.model`。旧版的 `agent`、`codex`、`review.backend` 和 `review.model` 配置不再生效（`review.model` 保留迁移提示，提示改用 `agents.roles.review.model`），保存 Web 设置时会从 `overrides.yaml` 清理。
+OMP 模型、Web token、Tapd 数据源等配置见 `config.example.yaml` 内注释。调查、修复和独立评审统一使用 OMP；所有角色只认一个模型入口——`agents.roles.<role>.model`（未配置 = `omp.provider` 默认模型），Reviewer 需要独立模型时配 `agents.roles.review.model`。旧版的 `agent`、`codex`、`pi`、`review.backend` 和 `review.model` 配置不再生效（`review.model` 保留迁移提示，提示改用 `agents.roles.review.model`），保存 Web 设置时会从 `overrides.yaml` 清理。
 
 ### 同时修改项目目录和引擎目录
 
 主 `repos[].path` 仍是 Perforce 项目工作区；把一个或多个 Git 仓库放在同一项的
-`additional_dirs` 下即可。Pi 通过提示词中的根别名和绝对路径访问附加目录，不需要把工作目录写进 skill 配置。
+`additional_dirs` 下即可。OMP 通过 `--add-dir` 与提示词中的根别名/绝对路径访问附加目录，不需要把工作目录写进 skill 配置。
 
 每个 Bug 开始前，工具要求附加 Git 仓库处于干净状态，并从 `base_branch` 创建分支：
 `<主分支>_<作者><yyyyMMddHHmmss>`，例如 `branch_0.7.0_developer20260707171730`。
@@ -118,7 +118,7 @@ Pi 模型、Web token、Tapd 数据源等配置见 `config.example.yaml` 内注�
 目录以 `/` 结尾，也支持 Git glob。不要把源码目录加入此列表。
 修复成功后在该分支本地 commit 并切回主分支，但不会 push；失败或取消时仅清理本次工具创建的分支。
 调查与结果中的文件使用根别名区分，例如 `project:Source/Game.cpp`、
-`engine:Engine/Source/Runtime.cpp`。目录访问范围由提示词、工具白名单和修复范围检查约束，Pi 不提供操作系统级目录沙箱。
+`engine:Engine/Source/Runtime.cpp`。目录访问范围由提示词、工具白名单和修复范围检查约束，OMP 不提供操作系统级目录沙箱。
 
 MCP 采用注册表配置：所有 `enabled: true` 的 server 都会在 Agent 启动时自动加载，后续增加 MCP 只需在 YAML 追加一项，不需要修改 TypeScript。示例：
 
@@ -193,9 +193,9 @@ Agent 工具调用总次数和同一工具次数均不设置固定上限，`find
 
 调查阶段仍会转 `blocked_workspace` 的只有四类明确的工作区/权限结论（解析器 `isWorkspaceSafetyReason` 与调查提示词共用同一套措辞）：目标修改路径/仓库不在允许访问范围、工作区或目标仓库缺权限而无法读写、无法在当前工作区安全修改、无法安全选择目标仓库或修改位置；另有 MCP/工作区基础设施故障。它们不消耗修复尝试次数，交人工处理。只说「某符号定义在 project 工作区之外的同名模块中」「无法读取工作区之外的外部依赖版本」「未确认该改动是否存在安全风险」或「Bug 所属仓库无法判断」都是证据缺口，会被判成 `调查证据尚未收敛` 走补查与自动重试，不会误判成工作区阻塞；**安全阻塞与普通缺口同时出现时两者都保留**——阻塞照旧交人工，缺口留在 `validation_errors` 并进入失败原因，绝不静默丢掉。`reproduction.before` 只接受实际观察到的失败或等价静态证据：「修复前基线不可确认」这类原文既不会让调查判为收敛（仍走定向补查与自动重试），也不会被当成修复前失败现象喂给实施 Agent，更不允许为了通过格式检查编造 before。必须修改但 MCP/权限无法安全处理的资源仍在实施阶段走 `manual_assets` / `manual_only` / `candidate_partial`。
 
-Pi 的 `grep` / `find` 通过本地扩展默认搜索源码目录，编码阶段默认搜索计划文件所在目录；可显式指定相关路径扩大范围。递归搜索排除生成目录、二进制与 Windows `nul` 文件，每次最多 30 秒并保留部分结果；Shell 搜索也设置 30 秒单次超时，编译验证不受此限制。调查和收尾都超时时，会同时保存两段错误和轨迹。编码超时后的重试在工单上下文一致且计划路径仍有效时沿用调查检查点，由编码阶段重新核对源码；人工重试保留证据。独立评审发现的问题仍须修正，不因超时或重试而跳过。
+OMP 的 `grep` / `find` 通过本地扩展默认搜索源码目录，编码阶段默认搜索计划文件所在目录；可显式指定相关路径扩大范围。递归搜索排除生成目录、二进制与 Windows `nul` 文件，每次最多 30 秒并保留部分结果；Shell 搜索也设置 30 秒单次超时，编译验证不受此限制。调查和收尾都超时时，会同时保存两段错误和轨迹。编码超时后的重试在工单上下文一致且计划路径仍有效时沿用调查检查点，由编码阶段重新核对源码；人工重试保留证据。独立评审发现的问题仍须修正，不因超时或重试而跳过。
 
-调查未完成时，失败证据保存已调用工具、已有观察、未确认问题和压缩轨迹。工单内容与工作目录一致时，下一次只读调查直接续查缺口；工单变化时重新核对，不把旧断点当成已证实根因。Pi 收尾仅整理已有证据，使用精简提示并关闭该收尾调用的推理；调查、编码和评审的推理设置不变。每 30 秒记录等待响应、推理、输出或工具执行状态及计数，超时报错附上这些元数据，不记录推理内容。未完成调查会在管理台明确显示，不能当成修复成功。
+调查未完成时，失败证据保存已调用工具、已有观察、未确认问题和压缩轨迹。工单内容与工作目录一致时，下一次只读调查直接续查缺口；工单变化时重新核对，不把旧断点当成已证实根因。OMP 收尾仅整理已有证据，使用精简提示并关闭该收尾调用的推理；调查、编码和评审的推理设置不变。每 30 秒记录等待响应、推理、输出或工具执行状态及计数，超时报错附上这些元数据，不记录推理内容。未完成调查会在管理台明确显示，不能当成修复成功。
 
 Unreal 资源写入前仍须确认编辑器打开的工程就是该 P4 workspace；Agent 会比较 MCP 返回的项目根，发现不一致时停止写入。
 
@@ -207,7 +207,7 @@ WEB_TOKEN=...              # 管理台鉴权（URL 带 ?token= 或页面弹窗�
 # P4PORT/P4CLIENT/P4USER/P4PASSWD  # 也可放这里，优先级高于 config.yaml
 ```
 
-> 改连接配置不必动文件：管理台顶部 **⚙ 设置** 可在线编辑 Pi 模型与 p4/tapd 连接项，保存写 `overrides.yaml`（优先级最高）。
+> 改连接配置不必动文件：管理台顶部 **⚙ 设置** 可在线编辑 OMP 模型与 p4/tapd 连接项，保存写 `overrides.yaml`（优先级最高）。
 
 ## 运行
 
@@ -246,10 +246,10 @@ P4 范围门禁 → `verify_cmds` 机器验证 → 独立只读 Reviewer → Rev
 ### 准确率门禁
 
 - **结构化 Bug 上下文**：从 TAPD 原始字段整理复现步骤、预期/实际结果、环境、日志、评论和附件。
-- **图片/视频证据**：通过 TAPD MCP 把描述内图片和附件换成 300 秒临时 URL；Pi 会在请求层发送原生图片/视频内容块，不下载媒体，也不按模型名称硬编码能力。不支持该格式或抓取失败时自动降级为普通 URL 文本。
+- **图片/视频证据**：通过 TAPD MCP 把描述内图片和附件换成 300 秒临时 URL；OMP 会在请求层发送原生图片/视频内容块，不下载媒体，也不按模型名称硬编码能力。不支持该格式或抓取失败时自动降级为普通 URL 文本。
 - **自动修复准入**：描述过短、缺少复现信号时进入 `needs_info`；可由已启用 Unreal MCP 处理的资源类进入自动调查，其余资源类进入 `manual_only`；所有业务代码均按同一流程调查和修复，不按协议、账号等关键词分类拦截。
 - **严格验证**：未配置 `verify_cmds` 时只能生成 `candidate`，不会标记为“已验证”。
-- **范围限制**：默认最多 8 个文件、500 行 diff，超限转失败/人工分析，避免无关大改。
+- **范围限制**：默认最多 8 个文件，业务源码最多 500 行 diff（`max_diff_lines`），测试文件独立上限 1200 行（`max_test_diff_lines`），超限转人工分析，避免无关大改也不因合理单测误拦。
 - **计划白名单**：实际 P4 改动必须属于只读调查阶段声明的 `planned_files`，计划外文件会拒绝候选。
 - **工作区隔离**：default changelist 中若有无法归属当前 Bug 的遗留文件，任务进入 `blocked_workspace`，不调用 Agent、
   不消耗重试次数，也绝不把遗留改动混入当前补丁。大型专用工作区默认不做全目录 reconcile；Agent 漏掉 `p4 edit/add`
@@ -280,7 +280,7 @@ P4 范围门禁 → `verify_cmds` 机器验证 → 独立只读 Reviewer → Rev
 任务列表「处理中 N」分组标题栏右侧跟随当前处理中的 bug（SSE 每 2 秒推送），展示**当前阶段**、
 **这一刻正在跑的角色**与**该角色的模型**
 （`/api/status` 的 `current_stage`：`current_stage` / `current_stage_label` / `current_role` / `current_model`）。
-模型解析与真正调用 pi 时同源（`agents.roles.<role>.model || pi.provider` 默认模型）：
+模型解析与真正调用 omp 时同源（`agents.roles.<role>.model || omp.provider` 默认模型）：
 调查 / 实施阶段的 recovery 收尾子调用期间会同步切到 `recovery` 角色及其模型（阶段标签不变），
 coordinator 的两次只读调用期间切到 `coordinator`，跑完随即还原；
 准备、准入、机器验证等不调用模型的阶段 `current_role` 为 `null`、`current_model` 为空串，前端显示「—」；
@@ -289,9 +289,9 @@ coordinator 的两次只读调用期间切到 `coordinator`，跑完随即还原
 
 **模型展示口径（三个字段各司其职，互不冒充）**：
 
-- `job.model` / `default_model`：**默认回退模型** = `pi.provider` 的模型，即「没配
+- `job.model` / `default_model`：**默认回退模型** = `omp.provider` 的模型，即「没配
   `agents.roles.<role>.model` 的角色会回落到哪个模型」。它**不代表任何一次调用真的用过它**，
-  设置页与详情页都按这个措辞展示（设置页另有 `pi.agent_roles` 角色模型配置摘要）。
+  设置页与详情页都按这个措辞展示（设置页另有 `omp.agent_roles` 角色模型配置摘要）。
 - `job.role_models`：后端解析后的「角色 → 该角色实际会用的模型」摘要（含未配置的角色与
   `uses_default_model` 标记），用于说明配置口径。
 - `detail.actual_models`：**本次任务真正调用过的** role/model 列表（`[{role, model, calls}]`），
@@ -301,7 +301,7 @@ coordinator 的两次只读调用期间切到 `coordinator`，跑完随即还原
 ## 工作原理
 
 ```
-Tapd ──MCP(个人令牌)──> Orchestrator(worker) ───────────> Pi subprocess
+Tapd ──MCP(个人令牌)──> Orchestrator(worker) ───────────> OMP subprocess
 Tapd ──REST(API账号)──>       │        │
       ^                       │        └── reconcile/edit/add ─> Perforce workspace
       └── 评论回写(不改状态)   │
@@ -317,7 +317,7 @@ Tapd ──REST(API账号)──>       │        │
          │  只做三件事：维护状态机 / 派发单阶段调用 / 按事实验收（P4、Git、验证命令、评审结论）
          │  自己不做代码修改，不替 Agent 判断根因
          └── 派发 8 个调用点，每处都显式标注角色（role）
-第 2 层  子 Agent = `pi --print --mode json` 子进程（每次调用一个全新上下文，不共享会话）
+第 2 层  子 Agent = `omp --print --mode json` 子进程（每次调用一个全新上下文，不共享会话）
             只做单一阶段：调查 / 实施 / 评审 / 恢复
 ```
 
@@ -325,14 +325,14 @@ Tapd ──REST(API账号)──>       │        │
   阶段顺序、phase 取值、错误类型、P4/Git 流程与 provider 冷却语义都由 Orchestrator 决定，角色层不参与。
 - **两层拓扑（文档约束，非运行时开关）**：`src/agentRoles.ts` 的
   `SUB_AGENT_ORCHESTRATION_DEPTH = 1` / `ORCHESTRATION_MAX_DEPTH = 2` 只是把上述拓扑写进代码常量，
-  并让每次调用的审计带上 `orchestration_depth: 1`。Pi 子进程没有任何回调本编排器的入口
-  （没有把 worker 暴露成 Pi 工具 / MCP / 扩展），因此**不存在子调用递归**；这里不宣称运行时强制执行。
+  并让每次调用的审计带上 `orchestration_depth: 1`。OMP 子进程没有任何回调本编排器的入口
+  （没有把 worker 暴露成 OMP 工具 / MCP / 扩展），因此**不存在子调用递归**；这里不宣称运行时强制执行。
 - **并发边界**：只读角色（investigation / review）之间的并发是**未来边界**，当前全部串行；
   **实施、P4、Git 与交付永远保持串行**，不引入任何并行写入。
 - **可审计**：`agent_input` / `agent_usage` 审计事件带 `role`、解析后的 `model`、`timeout_s`、
-  `tools`、`sandbox` 与 `prompt_hash`；进度区单独一行显示 `Pi: 角色 role=…`。
+  `tools`、`sandbox` 与 `prompt_hash`；进度区单独一行显示 `OMP: 角色 role=…`。
   审计只落 prompt 的哈希，**不落 prompt 明文**。尝试元数据里另有 `agent_roles` 覆盖快照与
-  `default_model`（= `pi.provider` 的默认回退模型；**不是**本次实际调用的模型，
+  `default_model`（= `omp.provider` 的默认回退模型；**不是**本次实际调用的模型，
   实际调用过的 role/model 只以 `agent_input` 为准，见管理台一章的 `actual_models`）。
 
 角色 ⇒ 调用点与阶段（`phase` 是审计里的旧字段，取值保持不变）：
@@ -350,7 +350,7 @@ Tapd ──REST(API账号)──>       │        │
 ```yaml
 agents:
   roles:
-    investigation: { model: "", timeout_s: 1800 }   # 空模型 = 沿用 pi.provider 的模型
+    investigation: { model: "", timeout_s: 1800 }   # 空模型 = 沿用 omp.provider 的模型
     implementation: { model: "", timeout_s: 2400 }
     review: { model: "review-role", timeout_s: 1200 }
     recovery: { timeout_s: 600 }                    # 收尾/修正仍受既有派生上限约束
@@ -362,13 +362,13 @@ agents:
   写进配置会只作为启动告警提示。
 - 别名 `investigator` / `implementer` / `reviewer` 自动归一到规范角色名；
   未知角色名或非法 `timeout_s` 只出配置告警，不阻断启动、也不改变默认行为。
-- **模型优先级**：显式调用参数 > `agents.roles.<role>.model` > `pi.provider` 默认。
+- **模型优先级**：显式调用参数 > `agents.roles.<role>.model` > `omp.provider` 默认。
   这是唯一的模型入口，`review` 角色也一样（旧的 `review.model` 已移除，Reviewer 要独立模型只能配 `agents.roles.review.model`）。
   裸模型名会自动补 `provider/` 前缀。
 - **时限优先级**：显式调用参数 > `agents.roles.<role>.timeout_s` > 该阶段原有预算。
   收尾/补查等派生调用额外套用 `min(角色时限, 既有派生上限)`，**不会放大收尾预算**。
 - 角色模型只在 `config.yaml` 的 `agents.roles` 里配置（Web 设置页不提供角色模型入口，
-  它只编辑 Pi provider、p4、tapd 连接项）；设置接口也不再读写已移除的 `review.model`。
+  它只编辑 OMP provider、p4、tapd 连接项）；设置接口也不再读写已移除的 `review.model`。
 - 每个角色的职责、读写/工具边界、典型调用点，以及 `model` / `timeout_s` 的回退规则，
   逐条写在 `config.yaml` 与 `config.example.yaml` 的 `agents.roles` 段注释里（尤其 `recovery`
   覆盖三类调用、有意不配 `timeout_s`），本文表格只给对照摘要。
@@ -382,7 +382,7 @@ agents:
 > 因此只有配置里出现 `agents.roles.coordinator` 且解析出至少一个有效字段（`model` 或 `timeout_s`）才生效；
 > 不写它 = 调用序列与改造前逐字一致（不产生任何额外模型调用）。示例配置见 `config.example.yaml`。
 > 注意 `coordinator: {}` 这类「没有任何有效字段」的写法会被角色层按既有规则丢弃（空值不产生行为差异），
-> 请至少写上 `model:`（留空即沿用 pi.provider 默认模型）。
+> 请至少写上 `model:`（留空即沿用 omp.provider 默认模型）。
 > **必须写在 `agents.roles.coordinator`**：写在 `agents.coordinator`（少一层 `roles`）不会被解析，
 > 属于静默失效——因此 `parseAgentsConfig` 会对 `agents` 下除 `roles` 外的未知键直接告警并提示
 > 改写成 `agents.roles.coordinator`（启动日志的 `[配置警告]` 与会话内设置页都能看到）。
@@ -403,7 +403,7 @@ agents:
   `plan_hash` / `summary_hash`（正文会进 prompt 与交付描述，与 `agent_input` 同口径只落哈希，不落正文）。
 
 与 DSH preset 的区别：DSH 的 agent preset 是「一个进程内的多角色会话编排」；本项目是
-**Pi 子进程编排**——每个阶段独立 spawn 一次 `pi`，上下文不跨阶段残留，编排状态保存在 SQLite 与 P4/Git 事实里。
+**OMP 子进程编排**——每个阶段独立 spawn 一次 `omp`，上下文不跨阶段残留，编排状态保存在 SQLite 与 P4/Git 事实里。
 因此角色层只是把原先隐式的调用意图显式化、可配置化、可审计化，而不是引入新的调度引擎。
 
 **新状态机**：
@@ -452,16 +452,17 @@ pending → in_progress
 精确同步单次默认超时 10 分钟；超时会进入 `blocked_workspace` 且不消耗 Bug 重试次数，只有网络抖动、
 文件占用等瞬时错误会在 P4 层重试。
 个人本地 skill 可在 P4 工作区根目录的 `.p4ignore` 中忽略 `.agents/skills/`、`.agent/skills/`，
-并配置 `p4.ignore: .p4ignore`（或环境变量 `P4IGNORE=.p4ignore`）。忽略只影响 P4 跟踪，Pi 仍可加载这些 skill。
+并配置 `p4.ignore: .p4ignore`（或环境变量 `P4IGNORE=.p4ignore`）。忽略只影响 P4 跟踪，OMP 仍可加载这些 skill。
 
-**团队 skill**：Pi 后端自动挂载仓库下的 `.agents/skills` / `.agent/skills`（存在才挂）——
+**团队 skill**：OMP 后端自动通过 `--config` overlay 挂载仓库下的 `.agents/skills` / `.agent/skills`（存在才挂）——
 同事放在版本库里的 skill 修复 Agent 也能用。目录结构 `<名字>/SKILL.md`（frontmatter 需
-name + description，文件必须无 BOM）。可用 `pi.skill_dirs` 覆盖。
+name + description，文件必须无 BOM）。可用 `omp.skill_dirs` 覆盖。
+
+**领域排错映射**：`prompts/domain-map.md` 启动时读取并注入只读调查 Prompt，用于沉淀高频易混淆的 UI 入口、模块路径与配置表字段线索（删文件即停用）。
 
 **修复守则**：`prompts/defensive-patterns.md` 启动时读取并注入实施 Prompt。它按“检查点 / 必须保持的不变量 /
 常见坏修复”整理根因、异步竞争、取消与清理、重试幂等、状态机、缓存、协议、边界输入、验证诚实性和 diff 范围；
 只要求 Agent 应用与当前 Bug 有关的条目。删文件即停用。
-
 ## 历史 Bug 离线评测
 
 使用冻结的 JSON 数据集与 JSONL 配对试验比较模型或 Prompt；命令仅读取评测记录，不连接 P4、模型或 TAPD：

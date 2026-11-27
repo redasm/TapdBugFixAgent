@@ -396,13 +396,15 @@ describe("two-stage repair workflow", () => {
     expect(prompt).toContain("先阅读相关测试");
     expect(prompt).toContain("# 停止条件与人工介入边界");
     expect(prompt).not.toContain("工具调用次数不设固定上限");
-    expect(prompt).toContain("fd <name> <目录>");
-    expect(prompt).toContain("rg --files");
-    expect(prompt).toContain("搜索文件内容只使用");
+    expect(prompt).toContain("优先使用 `lsp`");
+    expect(prompt).toContain("`read`");
+    expect(prompt).toContain("`grep`");
+    expect(prompt).toContain("`find`");
+    expect(prompt).toContain("`scout`");
+    expect(prompt).toContain("# 领域模块与高频排错映射");
     expect(prompt).toContain("连续 3 次搜索或读取没有产生新的");
     expect(prompt).toContain("预算使用到约 60%");
-    expect(prompt).toContain("不要用 `find`");
-    // 只读沙箱既没有 shell 也不挂载 Perforce/Git 客户端：提示不得再要求执行不可用的 p4/git 命令
+    expect(prompt).not.toContain("fd <name> <目录>");
     expect(prompt).toContain("不提供 shell");
     expect(prompt).toContain("p4 与 git 命令都不可用");
     expect(prompt).toContain("不得写入 blocked_reasons");
@@ -605,7 +607,7 @@ describe("strict verification pipeline", () => {
     expect(result.steps[1].output).toContain("regression failed");
   });
 
-  it("补丁超过文件数或 diff 行数限制时拒绝进入自动验证状态", () => {
+  it("补丁超过文件数或 diff 行数限制时拒绝进入自动验证状态；测试文件与业务源码分桶统计", () => {
     const tooManyFiles = assessPatchScope(["a", "b", "c"], "+x\n-y", 2, 100);
     const tooManyLines = assessPatchScope(["a"], "+1\n+2\n+3", 5, 2);
 
@@ -613,8 +615,38 @@ describe("strict verification pipeline", () => {
     expect(tooManyFiles.reasons.join(" ")).toContain("文件数");
     expect(tooManyLines.ok).toBe(false);
     expect(tooManyLines.reasons.join(" ")).toContain("diff");
-  });
 
+    // 业务源码 2 行 + 新增 InGameUnitTest 测试文件 6 行：总计 8 行超过 maxDiffLines=5，但业务仅 2 行应放行
+    const p4Diff = [
+      "==== //nami/Source/Client/TypeScript/Src/Game/Module/Map/MapView.ts#1 - MapView.ts ====",
+      "+const a = 1;",
+      "+const b = 2;",
+      "==== //nami/Source/Client/TypeScript/Src/Test/InGameUnitTest/Cases/MapViewTest.ts#1 - MapViewTest.ts ====",
+      "+line1", "+line2", "+line3", "+line4", "+line5", "+line6",
+    ].join("\n");
+    const splitOk = assessPatchScope(
+      ["MapView.ts", "InGameUnitTest/Cases/MapViewTest.ts"],
+      p4Diff,
+      8,
+      5,
+      10,
+    );
+    expect(splitOk.ok).toBe(true);
+    expect(splitOk.prod_changed_lines).toBe(2);
+    expect(splitOk.test_changed_lines).toBe(6);
+    expect(splitOk.changed_lines).toBe(8);
+
+    // 测试文件自身超过 maxTestDiffLines 时独立拒绝
+    const testTooBig = assessPatchScope(
+      ["MapView.ts", "InGameUnitTest/Cases/MapViewTest.ts"],
+      p4Diff,
+      8,
+      5,
+      4,
+    );
+    expect(testTooBig.ok).toBe(false);
+    expect(testTooBig.reasons.join(" ")).toContain("测试代码 diff 改动行数 6 超过自动修复上限 4");
+  });
   it("实际修改超出调查阶段 planned_files 时拒绝候选", () => {
     const ok = assessPlannedScope(
       ["//depot/client/src/Settings.ts", "//depot/client/tests/settings.test.ts"],

@@ -1,7 +1,7 @@
 import type { AgentMediaInput } from "../media.js";
 import { injectMediaIntoProviderPayload } from "../media.js";
 
-interface PiExtensionApi {
+interface OmpExtensionApi {
   on(
     event: "before_provider_request",
     handler: (
@@ -27,9 +27,9 @@ const mediaFromEnv = (): AgentMediaInput[] => {
   }
 };
 
-export default function mediaUrlExtension(pi: PiExtensionApi): void {
+export default function mediaUrlExtension(omp: OmpExtensionApi): void {
   const media = mediaFromEnv();
   if (!media.length) return;
-  pi.on("before_provider_request", (event, context) =>
+  omp.on("before_provider_request", (event, context) =>
     injectMediaIntoProviderPayload(event.payload, media, context.model?.api));
 }

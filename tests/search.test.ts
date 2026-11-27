@@ -3,7 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { defaultSearchPaths, runSearch, searchArguments } from "../src/search.js";
-import scopedSearch from "../src/piExtensions/scopedSearch.js";
+import scopedSearch from "../src/ompExtensions/scopedSearch.js";
 import { AgentTimeoutError, AgentInvestigationLimitError, withRecoveryEvidence, formatRetryEvidence } from "../src/agent.js";
 import { parseInvestigation } from "../src/repairWorkflow.js";
 
@@ -64,13 +64,15 @@ describe("bounded source search", () => {
   });
 
   it("caps shell search timeouts without shortening verification commands", () => {
-    let hook: (event: { toolName: string; input: Record<string, unknown> }) => void = () => {};
-    const names: string[] = [];
-    scopedSearch({ registerTool: (tool) => { names.push(String(tool.name)); }, on: (_event, handler) => { hook = handler; } });
-    expect(names).toEqual(["lookup_symbol", "find_references", "find_related_implementations", "grep", "find"]);
+    let hook: (event: { toolName: string; input: Record<string, unknown> }) => { input?: Record<string, unknown> } | void = () => {};
+    const tools: Array<Record<string, unknown>> = [];
+    scopedSearch({ registerTool: (tool) => { tools.push(tool); }, on: (_event, handler) => { hook = handler; } });
+    expect(tools.map((t) => String(t.name))).toEqual(["lookup_symbol", "find_references", "find_related_implementations", "grep", "find"]);
+    expect(tools.every((t) => t.loadMode === "essential")).toBe(true);
     const search = { toolName: "bash", input: { command: 'cd "repo" && rg -n Mark .', timeout: 600 } };
-    hook(search);
+    const revised = hook(search);
     expect(search.input.timeout).toBe(30);
+    expect(revised?.input?.timeout).toBe(30);
     const build = { toolName: "bash", input: { command: "npm run build", timeout: 600 } };
     hook(build);
     expect(build.input.timeout).toBe(600);

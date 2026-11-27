@@ -2,8 +2,8 @@
  * 编译后最小探针：coordinator（plan/summary）与 provider 模型注册。
  *
  * 为什么需要它：本沙箱禁止任何带管道 stdio 的子进程（vitest 的 tinypool / vite 都要 fork，
- * 真实 `pi` 也是 stdio: ["ignore","pipe","pipe"]），`npx vitest run` 直接以 spawn EPERM 退出。
- * 因此这里用 dist/ 的编译产物直接执行 tests/agentRoles.test.ts、tests/piConfig.test.ts 中
+ * 真实 `omp` 也是 stdio: ["ignore","pipe","pipe"]），`npx vitest run` 直接以 spawn EPERM 退出。
+ * 因此这里用 dist/ 的编译产物直接执行 tests/agentRoles.test.ts、tests/ompConfig.test.ts 中
  * 新增用例的等价断言，作为可执行证据。
  *
  * 覆盖：
@@ -11,7 +11,7 @@
  *     事实不可改写、非硬约束措辞）；
  *  2) Worker 编排的真实调用点：plan 在调查前、summary 在交付前，均为 role=coordinator +
  *     tools=[] + read-only；成功注入；失败降级且不影响任务结论；取消必须向上抛；
- *  3) ensurePiModels：缺 model_id 仍按 base_url/api_key 注册 provider；动态收集 agents.roles
+ *  3) ensureOmpModels：缺 model_id 仍按 base_url/api_key 注册 provider；动态收集 agents.roles
  *     中属于该 provider 的全部模型；跨 provider 不误注册；model_id 仅可选回退；配置告警合理。
  *
  * 唯一被替换的边界仍是操作系统的子进程（见上）；其余全部走 dist/ 里的真实编译代码。
@@ -25,6 +25,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { inspect } from "node:util";
+import yaml from "js-yaml";
 
 // ---- 子进程边界：只提供「能正常结束、无输出」的假子进程（本探针不依赖任何外部命令） ----
 const require = createRequire(import.meta.url);
@@ -52,12 +53,12 @@ const {
   parseCoordinatorPlan, parseCoordinatorSummary,
 } = await import("../dist/coordinator.js");
 const {
-  AGENT_ROLES, piProviderModelIds, piProviderModelsProblem, roleModelIdsForProvider, parseAgentsConfig,
+  AGENT_ROLES, ompProviderModelIds, ompProviderModelsProblem, roleModelIdsForProvider, parseAgentsConfig,
   agentRoleEffectiveModel, agentRoleModelSummary,
 } = await import("../dist/agentRoles.js");
 const { actualModelUses } = await import("../dist/attemptAudit.js");
 const {
-  PiAgent, ensurePiModels, effectivePiModel, AgentCancelledError, AgentTimeoutError,
+  OmpAgent, ensureOmpModels, effectiveOmpModel, AgentCancelledError, AgentTimeoutError,
   AgentInvestigationLimitError,
 } = await import("../dist/agent.js");
 const { Worker, _COORDINATOR_PLAN_TIMEOUT_S, _COORDINATOR_SUMMARY_TIMEOUT_S } = await import("../dist/worker.js");
@@ -182,7 +183,7 @@ function makeWorker(repoDir, agentsRaw = ENABLED_COORDINATOR_ROLES) {
     exclude_status: ["resolved", "closed", "rejected"],
     priority_weight: { ...DEFAULT_PRIORITY_WEIGHT },
     workspaces: [{ workspace_id: "111", owner: "me", repos: [{ name: "r", path: repoDir, verify_cmds: [] }], default_repo: "r" }],
-    pi: { provider: { id: "gateway", model_id: "fix-model" } },
+    omp: { provider: { id: "gateway", model_id: "fix-model" } },
     p4: {}, web: {}, tapd: {}, config_path: "",
   };
   const worker = new Worker(cfg, store);
@@ -194,12 +195,12 @@ function makeWorker(repoDir, agentsRaw = ENABLED_COORDINATOR_ROLES) {
   return worker;
 }
 
-const originalRun = PiAgent.prototype.run;
+const originalRun = OmpAgent.prototype.run;
 function restorePrototypes() {
-  PiAgent.prototype.run = originalRun;
+  OmpAgent.prototype.run = originalRun;
 }
 
-/** 启用 coordinator 的等价写法：`model: ''` 会解析成 `{ model: '' }`（空 = 沿用 pi.provider）。 */
+/** 启用 coordinator 的等价写法：`model: ''` 会解析成 `{ model: '' }`（空 = 沿用 omp.provider）。 */
 const ENABLED_COORDINATOR_ROLES = { roles: { coordinator: { model: "" } } };
 /** 旧 config.yaml 的默认形态：整段省略 roles → 不启用 coordinator，调用序列逐字不变。 */
 const DISABLED_COORDINATOR_ROLES = { roles: {} };
@@ -213,12 +214,12 @@ async function runBug({ agents, results }) {
   const bug = makeBug();
   const calls = [];
   let coordinatorCalls = 0;
-  PiAgent.prototype.run = async (opts) => {
+  OmpAgent.prototype.run = async (opts) => {
     calls.push(opts);
     if (opts.role === "coordinator") {
       coordinatorCalls += 1;
       const outcome = results.coordinator?.[coordinatorCalls - 1];
-      if (outcome === "timeout") throw new AgentTimeoutError("Agent 调用超时(120s): pi", "");
+      if (outcome === "timeout") throw new AgentTimeoutError("Agent 调用超时(120s): omp", "");
       if (outcome) return outcome;
       // 默认：第一次是调查前的计划，第二次是交付前的汇总。
       return makeResult({ raw_output: coordinatorCalls === 1 ? PLAN_JSON : SUMMARY_JSON });
@@ -338,9 +339,9 @@ it("chain: 人工取消从 coordinator 调用向上传播：中断整个流程�
   const worker = makeWorker(repoDir);
   const bug = makeBug();
   const calls = [];
-  PiAgent.prototype.run = async (opts) => {
+  OmpAgent.prototype.run = async (opts) => {
     calls.push(opts);
-    if (opts.role === "coordinator") throw new AgentCancelledError("Agent 调用被人工取消: pi");
+    if (opts.role === "coordinator") throw new AgentCancelledError("Agent 调用被人工取消: omp");
     return makeInvestigation("project:Login.ts");
   };
   try {
@@ -367,10 +368,10 @@ const writeConfig = (dir, yaml) => {
   return loadConfig(file, path.join(dir, ".env"), path.join(dir, "overrides.yaml"));
 };
 
-it("unit: ensurePiModels 缺 model_id 时仍注册 provider，模型动态取自 agents.roles", () => {
+it("unit: ensureOmpModels 缺 model_id 时仍注册 provider，模型动态取自 agents.roles", () => {
   const dir = tmpdir("tapd-probe-models-");
   const config = writeConfig(dir, `
-pi:
+omp:
   provider:
     base_url: https://gateway.example.com
     api_key: test-key
@@ -379,22 +380,23 @@ agents:
     investigation: { model: inv-model }
     review: { model: review-model }
 `);
-  const modelFile = path.join(dir, "models.json");
-  ensurePiModels(config.pi, modelFile, config);
-  const gateway = JSON.parse(fs.readFileSync(modelFile, "utf8")).providers.gateway;
+  const modelFile = path.join(dir, "models.yml");
+  ensureOmpModels(config.omp, modelFile, config);
+  const gateway = yaml.load(fs.readFileSync(modelFile, "utf8")).providers.gateway;
   assert.equal(gateway.baseUrl, "https://gateway.example.com");
+  assert.equal(gateway.auth, "apiKey");
   assert.equal(gateway.apiKey, "test-key");
   assert.deepEqual(gateway.models.map((model) => model.id).sort(), ["inv-model", "review-model"]);
   // model_id 只作为可选回退：没有它时 --model 为空（各角色用自己的角色模型）
-  assert.equal(effectivePiModel(config.pi), "");
-  assert.deepEqual(piProviderModelIds(config).sort(), ["inv-model", "review-model"]);
-  assert.equal(piProviderModelsProblem(config), null);
+  assert.equal(effectiveOmpModel(config.omp), "");
+  assert.deepEqual(ompProviderModelIds(config).sort(), ["inv-model", "review-model"]);
+  assert.equal(ompProviderModelsProblem(config), null);
 });
 
 it("unit: 只收集属于本 provider 的角色模型，model_id 是可选的首个回退项", () => {
   const dir = tmpdir("tapd-probe-models-scope-");
   const config = writeConfig(dir, `
-pi:
+omp:
   provider:
     id: gateway
     base_url: https://gateway.example.com
@@ -407,9 +409,9 @@ agents:
     recovery: { model: "other-provider/other-model" }
     coordinator: { model: " gateway/coord-model " }
 `);
-  const modelFile = path.join(dir, "models.json");
-  ensurePiModels(config.pi, modelFile, config);
-  const gateway = JSON.parse(fs.readFileSync(modelFile, "utf8")).providers.gateway;
+  const modelFile = path.join(dir, "models.yml");
+  ensureOmpModels(config.omp, modelFile, config);
+  const gateway = yaml.load(fs.readFileSync(modelFile, "utf8")).providers.gateway;
   assert.deepEqual(gateway.models.map((model) => model.id),
     ["fix-model", "impl-model", "review-model", "coord-model"]);
   assert.ok(!JSON.stringify(gateway).includes("other-model"), "跨 provider 的模型不得误注册");
@@ -417,7 +419,7 @@ agents:
   assert.deepEqual(roleModelIdsForProvider("gateway",
     ["impl-model", "gateway/review-model", "other-provider/other-model"]),
   ["impl-model", "review-model"]);
-  assert.deepEqual(piProviderModelIds(config),
+  assert.deepEqual(ompProviderModelIds(config),
     ["fix-model", "impl-model", "review-model", "coord-model"]);
   assert.ok(AGENT_ROLES.includes("coordinator"));
 });
@@ -425,7 +427,7 @@ agents:
 it("unit: 注册不出任何模型时只告警不阻断，补齐任一项即消失", () => {
   const dir = tmpdir("tapd-probe-models-warn-");
   const empty = writeConfig(dir, `
-pi:
+omp:
   provider:
     id: gateway
     base_url: https://gateway.example.com
@@ -434,16 +436,16 @@ agents:
   roles:
     review: { model: "" }
 `);
-  const modelFile = path.join(dir, "models.json");
-  ensurePiModels(empty.pi, modelFile, empty);
-  assert.deepEqual(JSON.parse(fs.readFileSync(modelFile, "utf8")).providers.gateway.models, [],
+  const modelFile = path.join(dir, "models.yml");
+  ensureOmpModels(empty.omp, modelFile, empty);
+  assert.deepEqual(yaml.load(fs.readFileSync(modelFile, "utf8")).providers.gateway.models, [],
     "provider 仍然注册（base_url/api_key 生效），只是没有模型");
-  const problem = piProviderModelsProblem(empty);
+  const problem = ompProviderModelsProblem(empty);
   assert.ok(problem && problem.includes("agents.roles.<role>.model"));
   assert.ok(validateConfig(empty).includes(problem), "告警必须进入 validateConfig 的启动提示");
 
   const roleOnly = writeConfig(dir, `
-pi:
+omp:
   provider:
     id: gateway
     base_url: https://gateway.example.com
@@ -452,19 +454,19 @@ agents:
   roles:
     review: { model: review-model }
 `);
-  assert.equal(piProviderModelsProblem(roleOnly), null);
-  assert.deepEqual(piProviderModelIds(roleOnly), ["review-model"]);
+  assert.equal(ompProviderModelsProblem(roleOnly), null);
+  assert.deepEqual(ompProviderModelIds(roleOnly), ["review-model"]);
 
   const idOnly = writeConfig(dir, `
-pi:
+omp:
   provider:
     id: gateway
     base_url: https://gateway.example.com
     api_key: test-key
     model_id: fix-model
 `);
-  assert.equal(piProviderModelsProblem(idOnly), null);
-  assert.deepEqual(piProviderModelIds(idOnly), ["fix-model"]);
+  assert.equal(ompProviderModelsProblem(idOnly), null);
+  assert.deepEqual(ompProviderModelIds(idOnly), ["fix-model"]);
 });
 
 // ---------------------------------------------------------------------------
@@ -479,10 +481,10 @@ it("unit: 真实 config.yaml 的 coordinator 在 agents.roles 下启用，并沿
   );
   assert.deepEqual(cfg.agents.problems, [], "真实 config.yaml 不得再有角色层告警（coordinator 写错位置）");
   assert.deepEqual(cfg.agents.roles.coordinator, { model: "" });
-  assert.equal(effectivePiModel(cfg.pi), "gateway/gemini-3.8-flash");
-  assert.equal(agentRoleEffectiveModel(cfg, "coordinator", effectivePiModel(cfg.pi)),
+  assert.equal(effectiveOmpModel(cfg.omp), "gateway/gemini-3.8-flash");
+  assert.equal(agentRoleEffectiveModel(cfg, "coordinator", effectiveOmpModel(cfg.omp)),
     "gateway/gemini-3.8-flash");
-  const entry = agentRoleModelSummary(cfg, effectivePiModel(cfg.pi))
+  const entry = agentRoleModelSummary(cfg, effectiveOmpModel(cfg.omp))
     .find((item) => item.role === "coordinator");
   assert.deepEqual(
     { configured: entry.configured, model: entry.model, effective: entry.effective_model, fallback: entry.uses_default_model },
@@ -516,7 +518,7 @@ it("chain: recovery 收尾与 coordinator 调用期间显示各自角色，跑�
   });
   const bug = makeBug();
   const seen = [];
-  PiAgent.prototype.run = async (opts) => {
+  OmpAgent.prototype.run = async (opts) => {
     const stage = worker.status().current_stage;
     seen.push({ role: opts.role, stage: stage.current_stage, shown: stage.current_role, model: stage.current_model });
     if (opts.role === "coordinator") return makeResult({ raw_output: PLAN_JSON });
@@ -552,7 +554,7 @@ it("chain: recovery 收尾与 coordinator 调用期间显示各自角色，跑�
 it("unit: actual_models 只认审计 agent_input（多角色多模型 + 调用次数），不拿默认回退模型充数", async () => {
   const worker = makeWorker(tmpdir("tapd-probe-actual-models-"), DISABLED_COORDINATOR_ROLES);
   const bug = makeBug();
-  worker.store.upsertJob(bug, { agent_state: "candidate", agent: "pi", model: "gateway/fix-model" });
+  worker.store.upsertJob(bug, { agent_state: "candidate", agent: "omp", model: "gateway/fix-model" });
   // 详情页 = Tapd 实时字段 + 本地状态：固定「我的 bug 列表」让详情能取到 bug 行
   worker.fetchMyBugs = async () => [bug];
   const attemptId = worker.store.audit.begin({
@@ -600,10 +602,10 @@ it("chain: GET /api/settings 展示「默认回退模型」+ 角色模型摘要�
     assert.equal(res.status, 200);
     const body = await res.json();
     // 字段名 effective_model 保留（兼容），但语义是「默认回退模型」，并额外给出 default_model
-    assert.equal(body.pi.default_model, "gateway/fix-model");
-    assert.equal(body.pi.effective_model, "gateway/fix-model");
-    const byRole = (role) => body.pi.agent_roles.find((item) => item.role === role);
-    assert.equal(body.pi.agent_roles.length, AGENT_ROLES.length, "所有角色都要列出（含未配置的）");
+    assert.equal(body.omp.default_model, "gateway/fix-model");
+    assert.equal(body.omp.effective_model, "gateway/fix-model");
+    const byRole = (role) => body.omp.agent_roles.find((item) => item.role === role);
+    assert.equal(body.omp.agent_roles.length, AGENT_ROLES.length, "所有角色都要列出（含未配置的）");
     assert.deepEqual(
       { configured: byRole("coordinator").configured, effective: byRole("coordinator").effective_model, fallback: byRole("coordinator").uses_default_model },
       { configured: true, effective: "gateway/coord-model", fallback: false },
@@ -613,8 +615,8 @@ it("chain: GET /api/settings 展示「默认回退模型」+ 角色模型摘要�
       { configured: false, effective: "gateway/fix-model", fallback: true },
     );
     // 不泄露密钥：只回传「是否已设置」，绝不回传 api_key 明文（api_key_env 只是变量名）
-    assert.ok(!("api_key" in body.pi.provider), "设置接口不得回传 api_key 明文");
-    assert.equal(typeof body.pi.provider.has_api_key, "boolean");
+    assert.ok(!("api_key" in body.omp.provider), "设置接口不得回传 api_key 明文");
+    assert.equal(typeof body.omp.provider.has_api_key, "boolean");
   } finally {
     await new Promise((resolve) => server.close(resolve));
   }

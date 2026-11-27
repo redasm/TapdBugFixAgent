@@ -1,10 +1,10 @@
 /** Stream metadata only: never log private reasoning, prompts or credentials. */
-export class PiActivity {
+export class OmpActivity {
   private lastEventAt: number;
   private firstResponseAt?: number;
-  /** 首事件尚未到达：既不知道 pi 是否已启动模型请求，也不知道请求是否已发出。
+  /** 首事件尚未到达：既不知道 omp 是否已启动模型请求，也不知道请求是否已发出。
    *  旧文案「等待模型响应」在这种情况下会把“本地/进程侧没动静”误报成“已在等模型”。 */
-  private state = "等待 Pi 首个事件（模型请求是否发出尚未确认）";
+  private state = "等待 OMP 首个事件（模型请求是否发出尚未确认）";
   private thinkingChars = 0;
   private textChars = 0;
   private tools = 0;
@@ -43,7 +43,7 @@ export class PiActivity {
     if (event.type === "agent_end") { this.state = "模型已结束，等待进程退出"; described = true; }
     // 第一个事件不足以说明状态（session/agent_start/未知类型等）时，必须从“等待首个事件”
     // 过渡到“已有事件、请求状态仍未确认”，否则首事件到达后文案会自相矛盾。
-    if (this.events === 1 && !described) this.state = "Pi 已输出事件，等待模型响应（请求是否已发出未确认）";
+    if (this.events === 1 && !described) this.state = "OMP 已输出事件，等待模型响应（请求是否已发出未确认）";
   }
 
   summary(now = Date.now()): string {

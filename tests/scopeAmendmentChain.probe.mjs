@@ -49,7 +49,7 @@ const { Worker } = await import("../dist/worker.js");
 const { StateStore } = await import("../dist/state.js");
 const { bugFromDict } = await import("../dist/models.js");
 const { DEFAULT_PRIORITY_WEIGHT } = await import("../dist/config.js");
-const { PiAgent } = await import("../dist/agent.js");
+const { OmpAgent } = await import("../dist/agent.js");
 const { P4Client } = await import("../dist/p4.js");
 
 const cases = [];
@@ -270,7 +270,7 @@ it("unit: validateAmendedScope 仍是数量与范围上限的唯一来源", () =
 // 与 tests/core.test.ts 新增用例等价的完整链路断言
 // ---------------------------------------------------------------------------
 const originalProto = {
-  run: PiAgent.prototype.run,
+  run: OmpAgent.prototype.run,
   opened: P4Client.prototype.opened,
   sync: P4Client.prototype.sync,
   edit: P4Client.prototype.edit,
@@ -282,7 +282,7 @@ const originalProto = {
   revert: P4Client.prototype.revert,
 };
 function restorePrototypes() {
-  PiAgent.prototype.run = originalProto.run;
+  OmpAgent.prototype.run = originalProto.run;
   for (const key of Object.keys(originalProto)) {
     if (key === "run") continue;
     P4Client.prototype[key] = originalProto[key];
@@ -338,7 +338,7 @@ function makeWorker(repos) {
     exclude_status: ["resolved", "closed", "rejected"],
     priority_weight: { ...DEFAULT_PRIORITY_WEIGHT },
     workspaces: [{ workspace_id: "111", owner: "me", repos, default_repo: "" }],
-    pi: { provider: undefined },
+    omp: { provider: undefined },
     p4: {}, web: {}, tapd: {}, config_path: "",
   };
   const worker = new Worker(cfg, store);
@@ -369,7 +369,7 @@ async function runScenario({ calls, opened, repoDir, results, reviewEnabled = tr
   tweak?.(worker);
   const bug = makeBug();
   worker.__bugs = [bug];
-  PiAgent.prototype.run = async (opts) => {
+  OmpAgent.prototype.run = async (opts) => {
     calls.push(opts);
     return results[calls.length - 1](opts);
   };

@@ -20,7 +20,7 @@ interface ServerConfig {
   toolTimeoutSec: number;
 }
 
-interface PiExtensionApi {
+interface OmpExtensionApi {
   registerTool(tool: Record<string, unknown>): void;
   on(event: "session_shutdown", handler: () => void | Promise<void>): void;
 }
@@ -58,7 +58,7 @@ const resultContent = (result: Record<string, unknown>): Array<Record<string, un
   return mapped.length ? mapped : [{ type: "text", text: "MCP 工具执行完成（无文本输出）" }];
 };
 
-export default async function mcpProxyExtension(pi: PiExtensionApi): Promise<void> {
+export default async function mcpProxyExtension(omp: OmpExtensionApi): Promise<void> {
   const clients: Client[] = [];
   for (const server of configFromEnv()) {
     try {
@@ -92,35 +92,38 @@ export default async function mcpProxyExtension(pi: PiExtensionApi): Promise<voi
       for (const remote of listed.tools) {
         if (server.disabledTools.includes(remote.name)) continue;
         if (server.enabledTools && !server.enabledTools.includes(remote.name)) continue;
-        pi.registerTool({
-        name: toolName(server.name, remote.name),
-        label: `${server.name}/${remote.name}`,
-        description: `[MCP ${server.name}] ${remote.description ?? remote.name}`,
-        promptSnippet: `Call ${server.name}/${remote.name} through MCP`,
-        promptGuidelines: [
-          "优先使用已暴露的 MCP 原子工具；任何写入后都要调用相应读取、diff 或检查工具验证结果。",
-        ],
-        parameters: remote.inputSchema as never,
-        executionMode: "sequential",
-        async execute(
-          _toolCallId: string,
-          params: Record<string, unknown>,
-          signal?: AbortSignal,
-        ) {
-          const result = await client.callTool(
-            { name: remote.name, arguments: params },
-            undefined,
-            { signal, timeout: Math.max(1, server.toolTimeoutSec) * 1000 },
-          ) as Record<string, unknown>;
-          const content = resultContent(result);
-          if (result.isError) {
-            throw new Error(content.map((item) => String(item.text ?? "")).join("\n"));
-          }
-          return {
-            content,
-            details: { server: server.name, tool: remote.name, structuredContent: result.structuredContent },
-          };
-        },
+        omp.registerTool({
+          name: toolName(server.name, remote.name),
+          label: `${server.name}/${remote.name}`,
+          description: `[MCP ${server.name}] ${remote.description ?? remote.name}`,
+          promptSnippet: `Call ${server.name}/${remote.name} through MCP`,
+          promptGuidelines: [
+            "优先使用已暴露的 MCP 原子工具；任何写入后都要调用相应读取、diff 或检查工具验证结果。",
+          ],
+          // 必须声明 essential：OMP 默认把新注册扩展工具作为 discoverable 挂成 bash 命令，
+          // 只读调查/评审阶段没有 bash，不设为 essential 会导致模型看不到这些 MCP 工具。
+          loadMode: "essential",
+          parameters: remote.inputSchema as never,
+          executionMode: "sequential",
+          async execute(
+            _toolCallId: string,
+            params: Record<string, unknown>,
+            signal?: AbortSignal,
+          ) {
+            const result = await client.callTool(
+              { name: remote.name, arguments: params },
+              undefined,
+              { signal, timeout: Math.max(1, server.toolTimeoutSec) * 1000 },
+            ) as Record<string, unknown>;
+            const content = resultContent(result);
+            if (result.isError) {
+              throw new Error(content.map((item) => String(item.text ?? "")).join("\n"));
+            }
+            return {
+              content,
+              details: { server: server.name, tool: remote.name, structuredContent: result.structuredContent },
+            };
+          },
         });
       }
     } catch (error) {
@@ -128,7 +131,7 @@ export default async function mcpProxyExtension(pi: PiExtensionApi): Promise<voi
       console.error(`[MCP ${server.name}] 加载失败，已跳过: ${(error as Error).message}`);
     }
   }
-  pi.on("session_shutdown", async () => {
+  omp.on("session_shutdown", async () => {
     await Promise.allSettled(clients.map((client) => client.close()));
   });
 }

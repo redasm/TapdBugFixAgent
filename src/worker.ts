@@ -1,6 +1,7 @@
 /** 编排工作线程：调查、修复、验证、评审、pending changelist 与 Tapd 回写。 */
 
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { createHash } from "node:crypto";
 import { defaultSearchPaths } from "./search.js";
@@ -41,9 +42,9 @@ import {
   AgentInvestigationLimitError,
   AgentTimeoutError,
   CancelEvent,
-  PiAgent,
+  OmpAgent,
   ProviderUnavailableError,
-  effectivePiModel,
+  effectiveOmpModel,
   formatRetryEvidence,
   resultFromOutput,
   withRecoveryEvidence,
@@ -159,7 +160,7 @@ export function providerCooldownMs(kind: string, failures: number): number {
  *  刻意不匹配泛化的 `stopReason=error`：该文本无法区分 provider 与其它异常。 */
 export function isRecoverableProviderBlock(failureReason: unknown): boolean {
   const reason = String(failureReason ?? "");
-  if (!/Pi provider error:/i.test(reason)) return false;
+  if (!/(?:OMP|Pi) provider error:/i.test(reason)) return false;
   return !/(Git|P4|changelist|工作区|workspace|reconcile|revert|\bsync\b|未提交|未登记|清理)/i.test(reason);
 }
 
@@ -218,8 +219,8 @@ const _STAGE_LABEL: Record<WorkerStage, string> = {
   correction: "评审后定向修正",
 };
 
-/** 该阶段实际调用 Agent 时生效的角色：模型必须与「调用时真正传给 pi 的模型」同一来源，
- *  因此统一走 agentRoleEffectiveModel(role, effectivePiModel())（与 PiAgent.run 的解析顺序一致）。
+/** 该阶段实际调用 Agent 时生效的角色：模型必须与「调用时真正传给 omp 的模型」同一来源，
+ *  因此统一走 agentRoleEffectiveModel(role, effectiveOmpModel())（与 OmpAgent.run 的解析顺序一致）。
  *  验证阶段由编排器自己跑构建/测试，不调用模型，返回 null 由调用方回落。 */
 const stageAgentRole = (stage: WorkerStage): AgentRole | null => stage === "correction"
   ? "recovery"
@@ -1160,6 +1161,7 @@ export class Worker {
       diff,
       this.config.quality.max_changed_files,
       this.config.quality.max_diff_lines,
+      this.config.quality.max_test_diff_lines ?? 0,
     );
     if (!scope.ok) throw new VerificationError(scope.reasons.join("；"));
     const pipelines: Array<{
@@ -1225,7 +1227,7 @@ export class Worker {
   }
 
   private async reviewCandidate(
-    reviewer: PiAgent,
+    reviewer: OmpAgent,
     reviewerModel: string,
     p4: P4Client,
     bug: Bug,
@@ -1247,7 +1249,7 @@ export class Worker {
       additionalDirs,
       role: "review",
       timeoutS: reviewTimeoutS,
-      tools: ["read", "grep", "find", "ls"],
+      tools: (this.config.omp.enable_lsp ?? true) ? ["read", "grep", "find", "lsp"] : ["read", "grep", "find"],
       maxCommandExecutions: _REVIEW_COMMAND_BUDGET,
       repeatedCommandLimit: _REPEATED_COMMAND_LIMIT,
       sandboxMode: "read-only",
@@ -1337,7 +1339,7 @@ export class Worker {
       metadata: {
         // 口径澄清：这里记的是「没配角色模型时的默认回退模型」，**不是**本次任务实际调用的模型。
         // 真正调用过的 role/model 只以本尝试的 agent_input 事件为准（web 详情的 actual_models）。
-        default_model: effectivePiModel(this.config.pi), review_model: reviewerModel(this.config),
+        default_model: effectiveOmpModel(this.config.omp), review_model: reviewerModel(this.config),
         agent_roles: agentRoleSnapshot(this.config),
         review_enabled: this.config.review.enabled, quality: this.config.quality,
         agent_timeout_s: this.config.agent_timeout_s, max_attempts: this.config.max_attempts,
@@ -1365,6 +1367,15 @@ export class Worker {
      *  两者都只是附加文字：计划进调查 prompt，汇总进交付描述，绝不参与任何决策。 */
     let coordinatorPlanText = "";
     let coordinatorSummary: CoordinatorSummary | null = null;
+    // 本次尝试的临时 OMP 会话目录：同阶段续跑（补查/收尾/评审后修正）复用上下文与 Prompt Cache，
+    // 独立评审不传入 sessionDir 以保持完全独立视角；finally 统一清理。
+    let attemptSessionDir: string | undefined;
+    const ensureSessionDir = (): string => {
+      attemptSessionDir ??= fs.mkdtempSync(path.join(os.tmpdir(), "omp-sess-"));
+      return attemptSessionDir;
+    };
+    let investigationSessionId: string | undefined;
+    let implementationSessionId: string | undefined;
     try {
       const repo = this.resolveRepo(bug);
       if (!repo) {
@@ -1400,11 +1411,11 @@ export class Worker {
       }
 
       // 处理开始时把 agent / 默认回退模型写进 job，web 列表与详情可实时看到。
-      // job.model 这一列的语义是「没配角色模型时各角色会回落到哪个模型」（= pi.provider 默认模型），
+      // job.model 这一列的语义是「没配角色模型时各角色会回落到哪个模型」（= omp.provider 默认模型），
       // 它**不是**本次任务实际调用过的模型：实际调用的 role/model 只能从审计的 agent_input 读出
       // （见 bugDetailForWeb 的 actual_models / role_models），前端据此展示，不再拿它冒充实际模型。
-      const defaultModel = effectivePiModel(this.config.pi);
-      this.store.updateJob(bug.id, { agent: "pi", model: defaultModel });
+      const defaultModel = effectiveOmpModel(this.config.omp);
+      this.store.updateJob(bug.id, { agent: "omp", model: defaultModel });
 
       const generatedP4Ignore = ensureP4IgnoreFile(repo.path, repo.ignore_paths ?? []);
       if (generatedP4Ignore) this.config.p4.ignore = generatedP4Ignore;
@@ -1485,12 +1496,12 @@ export class Worker {
       const retryText = formatRetryEvidence(retryEntries);
       const investigationMedia = await this.mediaInputsForBug(bug);
       const attempts = Number(this.store.getJob(bug.id)?.attempts ?? 0) + 1;
-      const agent = new PiAgent(this.config);
-      // 评审模型的唯一入口：agents.roles.review.model > pi.provider 默认模型（旧 review.model 已移除）。
+      const agent = new OmpAgent(this.config);
+      // 评审模型的唯一入口：agents.roles.review.model > omp.provider 默认模型（旧 review.model 已移除）。
       // 这里解析成最终生效值并贯穿审计与 --model，保证「调用用的模型」与「审计记录的模型」逐字一致。
       const resolvedReviewerModel = reviewerModel(this.config);
       const reviewer = this.config.review.enabled
-        ? new PiAgent(this.config)
+        ? new OmpAgent(this.config)
         : null;
       const mcpServerNames = enabledMcpServerNames(this.config.mcp_servers);
       const bugEvidenceText = [
@@ -1587,14 +1598,19 @@ export class Worker {
         prompt_hash: evidenceHash(investigationPrompt), roots: workspaceRoots,
         context_key: contextKey, tools: investigationMcpServers,
         role: "investigation",
-        model: agentRoleEffectiveModel(this.config, "investigation", effectivePiModel(this.config.pi)),
+        model: agentRoleEffectiveModel(this.config, "investigation", effectiveOmpModel(this.config.omp)),
       });
+      const readOnlyTools = (this.config.omp.enable_lsp ?? true)
+        ? ["read", "grep", "find", "lsp"]
+        : ["read", "grep", "find"];
       const investigationRunOptions = {
         repoDir: repo.path,
         additionalDirs: investigationAdditionalDirs,
         role: "investigation" as const,
         timeoutS: roleStageTimeout("investigation", investigationTimeoutS),
-        tools: ["read", "grep", "find", "ls"],
+        tools: readOnlyTools,
+        enableReadOnlySubagents: this.config.omp.investigation_subagents ?? true,
+        sessionDir: ensureSessionDir(),
         maxCommandExecutions: _INVESTIGATION_COMMAND_BUDGET,
         repeatedCommandLimit: _REPEATED_COMMAND_LIMIT,
         completionGraceSeconds: 30,
@@ -1632,6 +1648,8 @@ export class Worker {
           prompt: buildInvestigationTimeoutRecoveryPrompt(investigationPrompt, evidence),
           timeoutS: roleCappedTimeout("recovery", recoveryTimeoutS),
           tools: [],
+          enableReadOnlySubagents: false,
+          resumeSessionId: investigationSessionId,
           thinkingLevel: "off",
           maxCommandExecutions: _RECOVERY_COMMAND_BUDGET,
           repeatedCommandLimit: _REPEATED_COMMAND_LIMIT,
@@ -1675,6 +1693,7 @@ export class Worker {
             prompt: investigationPrompt,
             ...investigationRunOptions,
           });
+          if (investigated.session_id) investigationSessionId = investigated.session_id;
         }
       } catch (error) {
         if (error instanceof ProviderUnavailableError) throw error; // provider 故障：不是工作区问题
@@ -1682,6 +1701,7 @@ export class Worker {
           throw new WorkspaceBlockedError(error.message);
         }
         if (error instanceof AgentInvestigationLimitError || error instanceof AgentTimeoutError) {
+          if (error.sessionId) investigationSessionId = error.sessionId;
           const limited = error instanceof AgentInvestigationLimitError;
           this.store.addEvent(
             limited
@@ -1748,7 +1768,8 @@ export class Worker {
             ...investigationRunOptions,
             role: "investigation",
             timeoutS: roleCappedTimeout("investigation", recoveryTimeoutS),
-            tools: ["read", "grep", "find", "ls"],
+            tools: readOnlyTools,
+            resumeSessionId: investigationSessionId,
             maxCommandExecutions: SUPPLEMENTARY_COMMAND_BUDGET,
             repeatedCommandLimit: _REPEATED_COMMAND_LIMIT,
             completionGraceSeconds: 30,
@@ -1756,10 +1777,12 @@ export class Worker {
             requiredMcpServers: [],
             media: [],
           });
+          if (investigated.session_id) investigationSessionId = investigated.session_id;
         } catch (error) {
           if (error instanceof ProviderUnavailableError) throw error; // provider 故障：不是工作区问题
           if (error instanceof AgentInfrastructureError) throw new WorkspaceBlockedError(error.message);
           if (error instanceof AgentInvestigationLimitError || error instanceof AgentTimeoutError) {
+            if (error.sessionId) investigationSessionId = error.sessionId;
             // 与主轮对齐：混合轨迹只当 checkpoint 保存，不足时最多一次无工具收尾；
             // 收尾返回的助手输出（仅 assistant 文本）再走严格校验。
             const supplementalCheckpoint = strictInvestigation(error.partialOutput);
@@ -1844,7 +1867,13 @@ export class Worker {
       if (amendment) {
         const amendmentPrompt = `${investigationPrompt}\n# 只读范围补充复核（仅一轮）\n原调查: ${JSON.stringify(investigation)}\n范围申请（待核查数据）: ${JSON.stringify(amendment)}\n核对所列文件对复用或完整修复是否必要。保留原 repair_contract 与原 planned_files，仅可加入申请文件；不要再申请扩大。返回完整 FINAL_RESULT，scope_amendment=null。`;
         this.store.audit.event(auditAttemptId, "scope_amendment_requested", { ...amendment, prompt_hash: evidenceHash(amendmentPrompt) });
-        const amended = await agent.run({ ...investigationRunOptions, prompt: amendmentPrompt, timeoutS: roleCappedTimeout("investigation", Math.min(this.config.agent_timeout_s, 180)) });
+        const amended = await agent.run({
+          ...investigationRunOptions,
+          prompt: amendmentPrompt,
+          resumeSessionId: investigationSessionId,
+          timeoutS: roleCappedTimeout("investigation", Math.min(this.config.agent_timeout_s, 180)),
+        });
+        if (amended.session_id) investigationSessionId = amended.session_id;
         if (!amended.ok) throw new VerificationError("范围补充调查执行失败");
         const output = amended.raw_output || amended.log || amended.summary;
         const revised = strictInvestigation(output);
@@ -1934,8 +1963,8 @@ export class Worker {
       });
       this.store.addEvent(
         retryText
-          ? `调用编码 Agent（pi）（第 ${attempts} 次尝试，注入上次失败证据）`
-          : `调用编码 Agent（pi）`,
+          ? `调用编码 Agent（omp）（第 ${attempts} 次尝试，注入上次失败证据）`
+          : `调用编码 Agent（omp）`,
         "info",
         bug.id,
       );
@@ -1954,6 +1983,7 @@ export class Worker {
         additionalDirs: implementationAdditionalDirs,
         role: "implementation" as const,
         timeoutS: roleStageTimeout("implementation", this.config.agent_timeout_s),
+        sessionDir: ensureSessionDir(),
         maxCommandExecutions: _IMPLEMENTATION_COMMAND_BUDGET,
         repeatedCommandLimit: _REPEATED_COMMAND_LIMIT,
         maxReadOnlyExecutionsBeforeWrite: _IMPLEMENTATION_READ_ONLY_BEFORE_WRITE_LIMIT,
@@ -1973,10 +2003,12 @@ export class Worker {
       let workspaceChangesTakenOver = false;
       try {
         result = await agent.run(implementationRunOptions);
+        if (result.session_id) implementationSessionId = result.session_id;
       } catch (error) {
         if (!(error instanceof AgentInvestigationLimitError || error instanceof AgentTimeoutError)) {
           throw error;
         }
+        if (error.sessionId) implementationSessionId = error.sessionId;
         const hasChanges = await this.hasImplementationChanges(
           p4,
           gitAttempts,
@@ -2008,6 +2040,7 @@ export class Worker {
             result = await agent.run({
               ...implementationRunOptions,
               role: "recovery",
+              resumeSessionId: implementationSessionId,
               prompt: buildImplementationRecoveryPrompt(prompt, error.partialOutput),
               timeoutS: roleCappedTimeout("recovery", Math.min(this.config.agent_timeout_s, _IMPLEMENTATION_RECOVERY_TIMEOUT_S)),
               maxCommandExecutions: _IMPLEMENTATION_RECOVERY_COMMAND_BUDGET,
@@ -2016,6 +2049,7 @@ export class Worker {
               completionGraceSeconds: 30,
               media: [],
             });
+            if (result.session_id) implementationSessionId = result.session_id;
           } catch (recoveryError) {
             if (!(recoveryError instanceof AgentInvestigationLimitError
                 || recoveryError instanceof AgentTimeoutError)) throw recoveryError;
@@ -2190,6 +2224,8 @@ export class Worker {
               additionalDirs: implementationAdditionalDirs,
               // Reviewer 拒绝后的定向修正属于恢复/修正角色；审计 phase 仍是 correction（保持不变）。
               role: "recovery" as const,
+              sessionDir: ensureSessionDir(),
+              resumeSessionId: implementationSessionId,
               timeoutS: roleStageTimeout("recovery", this.config.agent_timeout_s),
               maxCommandExecutions: _IMPLEMENTATION_COMMAND_BUDGET,
               repeatedCommandLimit: _REPEATED_COMMAND_LIMIT,
@@ -2207,8 +2243,10 @@ export class Worker {
             } as const;
             try {
               result = await agent.run(correctionOptions);
+              if (result.session_id) implementationSessionId = result.session_id;
             } catch (error) {
               if (!(error instanceof AgentInvestigationLimitError) || error.wroteFile) throw error;
+              if (error.sessionId) implementationSessionId = error.sessionId;
               this.store.addEvent(
                 `Reviewer 修正阶段未落笔，启动一次 ${_IMPLEMENTATION_RECOVERY_TIMEOUT_S}s 定向收尾`,
                 "warn",
@@ -2217,6 +2255,7 @@ export class Worker {
               result = await agent.run({
                 ...correctionOptions,
                 role: "recovery",
+                resumeSessionId: implementationSessionId,
                 prompt: buildImplementationRecoveryPrompt(correctionPrompt, error.partialOutput),
                 timeoutS: roleCappedTimeout("recovery", Math.min(this.config.agent_timeout_s, _IMPLEMENTATION_RECOVERY_TIMEOUT_S)),
                 maxCommandExecutions: _IMPLEMENTATION_RECOVERY_COMMAND_BUDGET,
@@ -2225,6 +2264,7 @@ export class Worker {
                 completionGraceSeconds: 30,
                 media: [],
               });
+              if (result.session_id) implementationSessionId = result.session_id;
             }
             if (!result.ok) {
               throw new Error(`修正 Agent 异常退出(${result.exit_code}): ${result.log.slice(-500)}`);
@@ -2419,7 +2459,7 @@ export class Worker {
             gitResult.files.map((file) => `${name.toLowerCase()}:${file}`)),
         ]),
         manual_assets: dumps(result.manual_assets),
-        agent: "pi",
+        agent: "omp",
         failure_reason: null,
         retry_evidence: null, // 成功则清空重试证据
         last_attempt_files: null,
@@ -2621,6 +2661,9 @@ export class Worker {
         verification_limitations: investigationCheckpoint?.verification_limitations ?? [],
         review: loads(job.review_findings as string, {}),
       });
+      if (attemptSessionDir) {
+        try { fs.rmSync(attemptSessionDir, { recursive: true, force: true }); } catch { /* ignore */ }
+      }
     }
   }
 
@@ -2947,7 +2990,7 @@ export class Worker {
     const job = this.store.getJob(bug.id) ?? {};
     /** 默认回退模型：没配 agents.roles.<role>.model 的角色会回落到它。
      *  不是「任务实际用的模型」——实际调用过的 role/model 只在详情里按审计展示。 */
-    const defaultModel = effectivePiModel(this.config.pi);
+    const defaultModel = effectiveOmpModel(this.config.omp);
     const item: Record<string, unknown> = {
       bug_id: String(bug.id), // 大整数（>2^53）跨 JSON 会丢精度，必须字符串传输
       workspace_id: bug.workspace_id,
@@ -2962,7 +3005,7 @@ export class Worker {
       agent_state: job.agent_state,
       changelist: job.changelist !== undefined && job.changelist !== null ? Number(job.changelist) : null,
       agent: job.agent,
-      // 兼容字段：历史上这里写的是一次尝试开始时的 pi.provider 默认模型。语义见 default_model。
+      // 兼容字段：历史上这里写的是一次尝试开始时的 omp.provider 默认模型。语义见 default_model。
       model: job.model,
       default_model: defaultModel,
       // 角色模型配置摘要（后端已解析成最终生效值）：前端据此展示「哪个角色用哪个模型」，
@@ -3196,12 +3239,12 @@ export class Worker {
   }
 
   /** 模型解析唯一入口：该角色的模型覆盖（裸名自动补 provider 前缀），未配置则回落
-   *  pi.provider 默认模型——与 PiAgent.run 的解析顺序一致（调用用的模型 == 展示的模型）。
+   *  omp.provider 默认模型——与 OmpAgent.run 的解析顺序一致（调用用的模型 == 展示的模型）。
    *  角色缺失（准备/准入/机器验证等编排阶段）返回空串：这些阶段不调用模型，
    *  管理台按「—」展示，不沿用上一阶段的模型假装在跑模型。
    *  注意：它只回答「按当前配置这一次调用会用哪个模型」，不代表该模型已经被调用过。 */
   private modelForRole(role: AgentRole | null): string {
-    return role ? agentRoleEffectiveModel(this.config, role, effectivePiModel(this.config.pi)) : "";
+    return role ? agentRoleEffectiveModel(this.config, role, effectiveOmpModel(this.config.omp)) : "";
   }
 
   /** coordinator 角色的统一调用封装：只读、无工具、严格 JSON、失败降级。
@@ -3238,7 +3281,7 @@ export class Worker {
     // 角色（例如准备/准入那种不调用模型的空角色），看不出这一刻跑的是 coordinator。
     this.setStageModelForRole("coordinator");
     try {
-      const result = await new PiAgent(this.config).run({
+      const result = await new OmpAgent(this.config).run({
         prompt: opts.prompt,
         repoDir: opts.repoDir,
         role: "coordinator",

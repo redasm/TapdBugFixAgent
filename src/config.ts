@@ -6,7 +6,7 @@ import { fileURLToPath } from "node:url";
 import yaml from "js-yaml";
 
 import type { AdmissionPolicy } from "./quality.js";
-import { parseAgentsConfig, piProviderModelsProblem, type AgentsConfig } from "./agentRoles.js";
+import { parseAgentsConfig, ompProviderModelsProblem, type AgentsConfig } from "./agentRoles.js";
 import { parseBehaviorConfig, type BehaviorChecksConfig } from "./behaviorDiscovery.js";
 import { parseVerificationCommands, resolveVerificationCommand, type VerificationCommand } from "./verificationCommands.js";
 import {
@@ -64,28 +64,33 @@ export interface WorkspaceConfig {
   default_repo: string;
 }
 
-/** 自定义 pi provider 配置（对应 ~/.pi/agent/models.json 的 providers.<id>）。
- *  配置了 provider 段时，agent 会在 spawn pi 前自动合并写入 models.json。
+/** 自定义 omp provider 配置（对应 ~/.omp/agent/models.yml 的 providers.<id>）。
+ *  配置了 provider 段时，agent 会在 spawn omp 前自动合并写入 models.yml。
  *  常用配置只需 base_url、api_key、model_id；其余字段用于覆盖默认值。
  */
-export interface PiProviderConfig {
+export interface OmpProviderConfig {
   id?: string;                 // 内部 provider 名称，默认 gateway
   base_url?: string;           // 网关地址
-  api_key_env?: string;        // 可选：改从指定环境变量读取 key，默认 PI_API_KEY
+  api?: string;                // 网关协议：默认 anthropic-messages（也支持 openai-completions 等）
+  api_key_env?: string;        // 可选：改从指定环境变量读取 key，默认 OMP_API_KEY（兼容 PI_API_KEY）
   api_key?: string;            // 网关 API Key
   auth_header?: boolean;       // 默认 true = Authorization: Bearer；false = x-api-key
-  model_id?: string;           // 模型 id（构造 `--model <provider>/<model_id>`）；必填（配合 provider 段）
+  model_id?: string;           // 模型 id（构造 `--model <provider>/<model_id>`）；可选回退项
   reasoning?: boolean;         // 默认 true
   context_window?: number;     // 默认 200000
   max_tokens?: number;         // 默认 32000
 }
 
-export interface PiConfig {
-  provider?: PiProviderConfig; // 配置了 provider 时自动合并写入 models.json；否则 pi 用默认鉴权/模型
-  /** 额外 skill 目录（相对仓库根或绝对路径）：spawn pi 时逐个 `--skill` 挂载。
-   *  团队仓库共享的 .agents/skills / .agent/skills 默认就会尝试，无需配置；
-   *  此字段用于覆盖默认或追加。 */
+export interface OmpConfig {
+  provider?: OmpProviderConfig; // 配置了 provider 时自动合并写入 models.yml；否则 omp 用默认鉴权/模型
+  /** 额外 skill 目录（相对仓库根或绝对路径）：spawn omp 时通过临时 --config overlay 的
+   *  skills.customDirectories 挂载。团队仓库共享的 .agents/skills / .agent/skills 默认会挂载；
+   *  此字段用于覆盖默认目录集合。 */
   skill_dirs?: string[];
+  /** 是否启用 OMP 原生共享 LSP 守护进程（默认 true；false 时传 --no-lsp）。 */
+  enable_lsp?: boolean;
+  /** 只读调查阶段是否允许通过 OMP `task` 并行派发只读 `scout` 子代理（默认 true）。 */
+  investigation_subagents?: boolean;
 }
 
 export interface QualityConfig {
@@ -94,6 +99,8 @@ export interface QualityConfig {
   require_verification: boolean;
   max_changed_files: number;
   max_diff_lines: number;
+  /** 测试文件（InGameUnitTest / *.test.ts 等）的独立 diff 行数上限；0 = 不单独限制。 */
+  max_test_diff_lines?: number;
 }
 
 export interface ReviewConfig {
@@ -107,15 +114,15 @@ export interface ReviewConfig {
  *  空字符串/undefined 的字段视为"保持不变"，不会被写入或覆盖。 */
 export interface SettingsOverrides {
   review?: Partial<ReviewConfig>;
-  pi?: { provider?: Partial<PiProviderConfig> };
+  omp?: { provider?: Partial<OmpProviderConfig> };
   p4?: Record<string, string>;
   tapd?: { backend?: string; access_token?: string; api_user?: string; api_password?: string };
 }
 
 export const SETTINGS_PATH = "overrides.yaml";
 
-const PI_PROVIDER_FIELDS = [
-  "id", "base_url", "api_key_env", "api_key", "auth_header",
+const OMP_PROVIDER_FIELDS = [
+  "id", "base_url", "api", "api_key_env", "api_key", "auth_header",
   "model_id", "reasoning", "context_window", "max_tokens",
 ] as const;
 const TAPD_SCALAR_FIELDS = ["backend", "access_token", "api_user", "api_password"] as const;
@@ -147,11 +154,11 @@ function mergeSettingsInto(target: Record<string, unknown>, ov: SettingsOverride
       cur[k] = v;
     }
   }
-  if (ov.pi?.provider) {
-    const cur = (target.pi ??= {}) as Record<string, unknown>;
+  if (ov.omp?.provider) {
+    const cur = (target.omp ??= {}) as Record<string, unknown>;
     const prov = (cur.provider ??= {}) as Record<string, unknown>;
-    for (const k of PI_PROVIDER_FIELDS) {
-      const v = (ov.pi.provider as Record<string, unknown>)[k];
+    for (const k of OMP_PROVIDER_FIELDS) {
+      const v = (ov.omp.provider as Record<string, unknown>)[k];
       if (v === undefined || v === null || v === "") continue;
       prov[k] = v;
     }
@@ -178,7 +185,7 @@ export function applySettingsOverrides(cfg: Config, ov: SettingsOverrides | null
   if (!ov) return;
   mergeSettingsInto({
     review: cfg.review,
-    pi: cfg.pi,
+    omp: cfg.omp,
     p4: cfg.p4,
     tapd: cfg.tapd,
   }, ov);
@@ -187,9 +194,10 @@ export function applySettingsOverrides(cfg: Config, ov: SettingsOverrides | null
 /** 把设置合并写回 overrides.yaml（保留已有其它项；下次启动 loadConfig 自动读回）。 */
 export function saveSettingsOverrides(ov: SettingsOverrides, path = SETTINGS_PATH): void {
   const raw = (readSettingsOverrides(path) ?? {}) as unknown as Record<string, unknown>;
-  // 保存时清理旧版本的后端选择；旧配置读取时也不会影响 Pi。
+  // 保存时清理旧版本的后端选择与已迁出的 pi 段；旧配置读取时也不会影响 OMP。
   delete raw.agent;
   delete raw.codex;
+  delete raw.pi;
   if (raw.review && typeof raw.review === "object") {
     // 已移除的旧字段：保存时顺手清理，避免旧 overrides.yaml 长期残留无效配置。
     delete (raw.review as Record<string, unknown>).backend;
@@ -212,7 +220,7 @@ export interface Config {
   exclude_status: string[];
   priority_weight: Record<string, number>;
   workspaces: WorkspaceConfig[];
-  pi: PiConfig;
+  omp: OmpConfig;
   p4: Record<string, string>;
   web: Record<string, string | number>;
   tapd: Record<string, unknown>;
@@ -311,8 +319,9 @@ function assertNoLegacyConfig(raw: Record<string, unknown>): void {
     ? raw.quality as Record<string, unknown>
     : {};
   if ("investigation_enabled" in quality) unsupported.push("quality.investigation_enabled");
-  const pi = raw.pi && typeof raw.pi === "object" ? raw.pi as Record<string, unknown> : {};
-  if ("model" in pi) unsupported.push("pi.model");
+  if ("pi" in raw) unsupported.push("pi（已迁移至 omp，请改用 omp 段）");
+  const omp = raw.omp && typeof raw.omp === "object" ? raw.omp as Record<string, unknown> : {};
+  if ("model" in omp) unsupported.push("omp.model");
   for (const [workspaceIndex, workspace] of (Array.isArray(raw.workspaces) ? raw.workspaces : []).entries()) {
     if (!workspace || typeof workspace !== "object") continue;
     const data = workspace as Record<string, unknown>;
@@ -345,13 +354,14 @@ export function loadConfig(configPath?: string, envFile?: string, settingsPath =
       require_verification: true,
       max_changed_files: 8,
       max_diff_lines: 500,
+      max_test_diff_lines: 1200,
     },
     review: { enabled: true, max_fix_rounds: 1 },
     agents: { roles: {}, problems: [] },
     exclude_status: [...DEFAULT_EXCLUDE_STATUS],
     priority_weight: { ...DEFAULT_PRIORITY_WEIGHT },
     workspaces: [],
-    pi: { provider: undefined },
+    omp: { provider: undefined },
     p4: {},
     web: { host: "127.0.0.1", port: 8080, token: "" },
     tapd: {},
@@ -394,6 +404,9 @@ export function loadConfig(configPath?: string, envFile?: string, settingsPath =
     qualityRaw.max_changed_files ?? cfg.quality.max_changed_files,
   );
   cfg.quality.max_diff_lines = Number(qualityRaw.max_diff_lines ?? cfg.quality.max_diff_lines);
+  cfg.quality.max_test_diff_lines = Number(
+    qualityRaw.max_test_diff_lines ?? cfg.quality.max_test_diff_lines,
+  );
   cfg.quality.admission.min_score = Number(
     admissionRaw.min_score ?? cfg.quality.admission.min_score,
   );
@@ -406,7 +419,7 @@ export function loadConfig(configPath?: string, envFile?: string, settingsPath =
 
 
   // 评审只保留 enabled / max_fix_rounds；Reviewer 的模型唯一入口是
-  // agents.roles.review.model（未配置 = pi.provider 默认模型）。
+  // agents.roles.review.model（未配置 = omp.provider 默认模型）。
   const reviewRaw = (raw.review ?? {}) as Record<string, unknown>;
   cfg.review.enabled = Boolean(reviewRaw.enabled ?? cfg.review.enabled);
   cfg.review.max_fix_rounds = Math.max(0, Number(
@@ -440,16 +453,17 @@ export function loadConfig(configPath?: string, envFile?: string, settingsPath =
     });
   }
 
-  const piRaw = (raw.pi ?? {}) as Record<string, unknown>;
-  cfg.pi = { provider: undefined };
-  const pvRaw = (piRaw.provider ?? {}) as Record<string, unknown>;
+  const ompRaw = (raw.omp ?? {}) as Record<string, unknown>;
+  cfg.omp = { provider: undefined };
+  const pvRaw = (ompRaw.provider ?? {}) as Record<string, unknown>;
   if (pvRaw && typeof pvRaw === "object" && Object.keys(pvRaw).length) {
     const numOrUndef = (v: unknown) => (v === undefined || v === null ? undefined : Number(v));
     const strOrUndef = (v: unknown) => (v === undefined || v === null ? undefined : String(v));
     const boolOrUndef = (v: unknown) => (v === undefined || v === null ? undefined : Boolean(v));
-    cfg.pi.provider = {
+    cfg.omp.provider = {
       id: String(pvRaw.id ?? ""),
       base_url: strOrUndef(pvRaw.base_url),
+      api: strOrUndef(pvRaw.api),
       api_key_env: strOrUndef(pvRaw.api_key_env),
       api_key: strOrUndef(pvRaw.api_key),
       auth_header: boolOrUndef(pvRaw.auth_header),
@@ -459,9 +473,15 @@ export function loadConfig(configPath?: string, envFile?: string, settingsPath =
       max_tokens: numOrUndef(pvRaw.max_tokens),
     };
   }
-  if (Array.isArray(piRaw.skill_dirs)) {
-    const dirs = piRaw.skill_dirs.map(String).filter((s) => s.trim());
-    if (dirs.length) cfg.pi.skill_dirs = dirs;
+  if (Array.isArray(ompRaw.skill_dirs)) {
+    const dirs = ompRaw.skill_dirs.map(String).filter((s) => s.trim());
+    if (dirs.length) cfg.omp.skill_dirs = dirs;
+  }
+  if (ompRaw.enable_lsp !== undefined && ompRaw.enable_lsp !== null) {
+    cfg.omp.enable_lsp = Boolean(ompRaw.enable_lsp);
+  }
+  if (ompRaw.investigation_subagents !== undefined && ompRaw.investigation_subagents !== null) {
+    cfg.omp.investigation_subagents = Boolean(ompRaw.investigation_subagents);
   }
 
   cfg.p4 = (raw.p4 ?? {}) as Record<string, string>;
@@ -590,9 +610,9 @@ export function validateConfig(cfg: Config): string[] {
   ));
   // 角色配置只提示不阻断：非法项已被 parseAgentsConfig 忽略，运行仍按默认角色行为。
   problems.push(...(cfg.agents?.problems ?? []));
-  // provider 注册（models.json）只依赖 base_url/api_key，模型来自 model_id 或角色配置；
-  // 两者都缺时提示具体缺口，否则用户只会看到 pi 报「找不到模型」而不知道从哪补。
-  const providerModelsProblem = piProviderModelsProblem(cfg);
+  // provider 注册（models.yml）只依赖 base_url/api_key，模型来自 model_id 或角色配置；
+  // 两者都缺时提示具体缺口，否则用户只会看到 omp 报「找不到模型」而不知道从哪补。
+  const providerModelsProblem = ompProviderModelsProblem(cfg);
   if (providerModelsProblem) problems.push(providerModelsProblem);
   if (!cfg.p4.client) problems.push("未配置 P4CLIENT（Agent 专用 p4 workspace）");
   return problems;

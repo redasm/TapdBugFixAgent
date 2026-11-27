@@ -23,8 +23,8 @@ import { actualModelUses } from "../src/attemptAudit.js";
 import { DEFAULT_PRIORITY_WEIGHT, loadConfig, validateConfig } from "../src/config.js";
 import type { Config, RepoConfig } from "../src/config.js";
 import {
-  AgentCancelledError, AgentInvestigationLimitError, AgentTimeoutError, PiAgent, ProviderUnavailableError,
-  effectivePiModel,
+  AgentCancelledError, AgentInvestigationLimitError, AgentTimeoutError, OmpAgent, ProviderUnavailableError,
+  effectiveOmpModel,
 } from "../src/agent.js";
 import { P4Client } from "../src/p4.js";
 import { StateStore } from "../src/state.js";
@@ -50,7 +50,7 @@ function loadRepoConfig(fileName: string): Config {
   );
 }
 
-/** 受限沙箱（DSH workspace-write）不允许带管道 stdio 的子进程，fake pi 无法启动。
+/** 受限沙箱（DSH workspace-write）不允许带管道 stdio 的子进程，fake omp 无法启动。
  *  此时角色解析仍在 spawn 之前完成，可用审计/进度断言；argv 断言在有 spawn 权限的环境执行。 */
 function pipeSpawnAvailable(): boolean {
   try {
@@ -77,18 +77,18 @@ afterEach(() => {
 });
 
 // ---------------------------------------------------------------------------
-// fake pi（与 core.test.ts 相同的 shim 机制；不调真实 pi / 模型）
+// fake omp（与 core.test.ts 相同的 shim 机制；不调真实 omp / 模型）
 // ---------------------------------------------------------------------------
-function writeFakePi(dir: string, body: string): void {
+function writeFakeOmp(dir: string, body: string): void {
   if (process.platform === "win32") {
-    fs.writeFileSync(path.join(dir, "pi.cmd"), "@echo off\r\n" + body + "\r\n");
+    fs.writeFileSync(path.join(dir, "omp.cmd"), "@echo off\r\n" + body + "\r\n");
   } else {
-    fs.writeFileSync(path.join(dir, "pi"), "#!/bin/sh\n" + body + "\n");
-    fs.chmodSync(path.join(dir, "pi"), 0o755);
+    fs.writeFileSync(path.join(dir, "omp"), "#!/bin/sh\n" + body + "\n");
+    fs.chmodSync(path.join(dir, "omp"), 0o755);
   }
 }
 
-function withFakePiOnPath(dir: string, fn: () => Promise<void>): Promise<void> {
+function withFakeOmpOnPath(dir: string, fn: () => Promise<void>): Promise<void> {
   const orig = process.env.PATH;
   process.env.PATH = dir + path.delimiter + (orig ?? "");
   return fn().finally(() => {
@@ -96,11 +96,11 @@ function withFakePiOnPath(dir: string, fn: () => Promise<void>): Promise<void> {
   });
 }
 
-/** 记录 argv 的 fake pi：用来证明角色模型真的拼进了 `--model`。 */
-function writeArgsRecordingPi(dir: string): void {
+/** 记录 argv 的 fake omp：用来证明角色模型真的拼进了 `--model`。 */
+function writeArgsRecordingOmp(dir: string): void {
   const script = path.join(dir, "args.cjs");
   fs.writeFileSync(script, "require('fs').writeFileSync('args.txt',JSON.stringify(process.argv.slice(2))); console.log('done');");
-  writeFakePi(dir, process.platform === "win32" ? `node "${script}" %*` : `node "${script}" "$@"`);
+  writeFakeOmp(dir, process.platform === "win32" ? `node "${script}" %*` : `node "${script}" "$@"`);
 }
 
 // ---------------------------------------------------------------------------
@@ -123,7 +123,7 @@ function makeConfig(over: Partial<Config> = {}): Config {
     exclude_status: ["resolved", "closed", "rejected"],
     priority_weight: { ...DEFAULT_PRIORITY_WEIGHT },
     workspaces: [],
-    pi: { provider: { id: "gateway", model_id: "fix-model" } },
+    omp: { provider: { id: "gateway", model_id: "fix-model" } },
     p4: {},
     web: {},
     tapd: {},
@@ -218,7 +218,7 @@ function stubMyBugs(w: Worker, bugs: Bug[]): void {
 function spyAgentRun(
   impl: (opts: { role?: string } & Record<string, unknown>) => Promise<AgentResult>,
 ): void {
-  vi.spyOn(PiAgent.prototype, "run").mockImplementation((async (opts: { role?: string }) => {
+  vi.spyOn(OmpAgent.prototype, "run").mockImplementation((async (opts: { role?: string }) => {
     if (opts.role === "coordinator") return makeResult({ raw_output: "" });
     return impl(opts as { role?: string } & Record<string, unknown>);
   }) as never);
@@ -244,7 +244,7 @@ describe("agents 角色配置", () => {
   it("解析 agents.roles（别名归一 + provider 前缀）；非法角色/取值只告警不生效", () => {
     const dir = tmpdir();
     fs.writeFileSync(path.join(dir, "config.yaml"), `
-pi:
+omp:
   provider:
     base_url: "https://gateway.example.com"
     model_id: fix-model
@@ -280,7 +280,7 @@ agents:
   it("parseAgentsConfig 对缺省/错误类型一律回落为空覆盖", () => {
     expect(parseAgentsConfig(undefined)).toEqual({ roles: {}, problems: [] });
     expect(parseAgentsConfig({ roles: 3 }).problems[0]).toContain("agents.roles");
-    // 显式写 model（含留空）算一次有效配置：`model: ""` = 启用该角色但沿用 pi.provider 默认模型
+    // 显式写 model（含留空）算一次有效配置：`model: ""` = 启用该角色但沿用 omp.provider 默认模型
     expect(parseAgentsConfig({ roles: { review: { model: "  " } } }).roles).toEqual({ review: { model: "" } });
     expect(parseAgentsConfig({ roles: { coordinator: { model: "" } } }).roles).toEqual({ coordinator: { model: "" } });
     // 没有任何有效字段的条目不留空对象覆盖，避免"看起来配置了角色"其实没有任何行为差异
@@ -325,9 +325,9 @@ agents:
     expect(cfg.agents!.roles.coordinator).toEqual({ model: "" });
     // 启用判定读的就是「角色条目是否存在且解析出有效字段」
     expect(Boolean(cfg.agents!.roles.coordinator)).toBe(true);
-    // model 留空 = 沿用 pi.provider 默认模型；该默认模型必须真的来自配置而不是被写死
+    // model 留空 = 沿用 omp.provider 默认模型；该默认模型必须真的来自配置而不是被写死
     expect(agentRoleModel(cfg, "coordinator")).toBe("");
-    const defaultModel = effectivePiModel(cfg.pi);
+    const defaultModel = effectiveOmpModel(cfg.omp);
     expect(defaultModel).toBeTruthy();
     expect(agentRoleEffectiveModel(cfg, "coordinator", defaultModel)).toBe(defaultModel);
     // 摘要口径：coordinator 标为「已配置，但走默认回退模型」
@@ -350,7 +350,7 @@ agents:
   });
 
   it("两层编排拓扑：子 Agent 深度为 1，最大深度 2（不提供递归派发入口）", () => {
-    // coordinator 与其它角色同级：它同样是「第 2 层的一次性 Pi 调用」，不是第 3 层。
+    // coordinator 与其它角色同级：它同样是「第 2 层的一次性 OMP 调用」，不是第 3 层。
     expect(AGENT_ROLES).toEqual([
       "investigation", "implementation", "review", "recovery", "coordinator",
     ]);
@@ -360,18 +360,18 @@ agents:
 });
 
 // ---------------------------------------------------------------------------
-// PiAgent：角色 -> 模型/时限/审计/进度
+// OmpAgent：角色 -> 模型/时限/审计/进度
 // ---------------------------------------------------------------------------
-describe("PiAgent 角色解析与审计", () => {
+describe("OmpAgent 角色解析与审计", () => {
   it("角色解析在 spawn 之前完成：审计与进度带 role/模型/时限，且不落 prompt 明文", async () => {
     const d = tmpdir();
-    writeArgsRecordingPi(d);
+    writeArgsRecordingOmp(d);
     const cfg = makeConfig({
       agents: { roles: { review: { model: "review-role", timeout_s: 240 } }, problems: [] },
     });
     const events: Array<Record<string, unknown>> = [];
     const progress: string[] = [];
-    await runToleratingSpawnFailure(() => new PiAgent(cfg).run({
+    await withFakeOmpOnPath(d, () => runToleratingSpawnFailure(() => new OmpAgent(cfg).run({
       prompt: "SECRET_PROMPT_MARKER_7d1",
       repoDir: d,
       role: "review",
@@ -379,7 +379,7 @@ describe("PiAgent 角色解析与审计", () => {
       sandboxMode: "read-only",
       onAudit: (event) => events.push(event),
       onProgress: (msg) => progress.push(msg),
-    }));
+    })));
 
     const input = events.find((event) => event.kind === "agent_input");
     expect(input).toBeDefined();
@@ -393,20 +393,20 @@ describe("PiAgent 角色解析与审计", () => {
     expect(JSON.stringify(events)).not.toContain("SECRET_PROMPT_MARKER_7d1");
     expect(progress.join("\n")).not.toContain("SECRET_PROMPT_MARKER_7d1");
     // 角色单独一行，原有进度行格式逐字不变
-    expect(progress.some((line) => line.endsWith("Pi: 角色 role=review（独立只读评审：核对 diff、验收证据与复用情况）"))).toBe(true);
+    expect(progress.some((line) => line.endsWith("OMP: 角色 role=review（独立只读评审：核对 diff、验收证据与复用情况）"))).toBe(true);
     expect(progress.some((line) =>
-      line.endsWith("Pi: 准备调用模型 gateway/review-role（sandbox=read-only，timeout=240s）"))).toBe(true);
+      line.endsWith("OMP: 准备调用模型 gateway/review-role（sandbox=read-only，timeout=240s）"))).toBe(true);
   });
 
-  it.skipIf(!PIPE_SPAWN_ALLOWED)("角色模型真正拼进 pi --model，并记录 agent_usage 角色", async () => {
+  it.skipIf(!PIPE_SPAWN_ALLOWED)("角色模型真正拼进 omp --model，并记录 agent_usage 角色", async () => {
     const d = tmpdir();
-    writeArgsRecordingPi(d);
+    writeArgsRecordingOmp(d);
     const cfg = makeConfig({
       agents: { roles: { review: { model: "review-role", timeout_s: 240 } }, problems: [] },
     });
     const events: Array<Record<string, unknown>> = [];
-    await withFakePiOnPath(d, async () => {
-      await new PiAgent(cfg).run({
+    await withFakeOmpOnPath(d, async () => {
+      await new OmpAgent(cfg).run({
         prompt: "x", repoDir: d, role: "review",
         onAudit: (event) => events.push(event),
       });
@@ -418,33 +418,37 @@ describe("PiAgent 角色解析与审计", () => {
 
   it("显式 model/timeout 优先于角色配置；未指定角色时沿用 agent_timeout_s 与 provider 默认模型", async () => {
     const d = tmpdir();
+    writeFakeOmp(d, "node -e \"console.log('done')\"");
     const cfg = makeConfig({
       agents: { roles: { review: { model: "review-role", timeout_s: 240 } }, problems: [] },
     });
     const explicit: Array<Record<string, unknown>> = [];
     const plain: Array<Record<string, unknown>> = [];
-    await runToleratingSpawnFailure(() => new PiAgent(cfg).run({
-      prompt: "x", repoDir: d, role: "review", model: "explicit/model", timeoutS: 42,
-      onAudit: (event) => explicit.push(event),
-    }));
-    await runToleratingSpawnFailure(() => new PiAgent(cfg).run({
-      prompt: "x", repoDir: d, onAudit: (event) => plain.push(event),
-    }));
+    await withFakeOmpOnPath(d, async () => {
+      await runToleratingSpawnFailure(() => new OmpAgent(cfg).run({
+        prompt: "x", repoDir: d, role: "review", model: "explicit/model", timeoutS: 42,
+        onAudit: (event) => explicit.push(event),
+      }));
+      await runToleratingSpawnFailure(() => new OmpAgent(cfg).run({
+        prompt: "x", repoDir: d, onAudit: (event) => plain.push(event),
+      }));
+    });
     expect(explicit.find((event) => event.kind === "agent_input"))
       .toMatchObject({ role: "review", model: "explicit/model", timeout_s: 42 });
-    // 无角色：模型回落到 pi.provider，时限回落到 agent_timeout_s（与改造前一致）
+    // 无角色：模型回落到 omp.provider，时限回落到 agent_timeout_s（与改造前一致）
     expect(plain.find((event) => event.kind === "agent_input"))
       .toMatchObject({ role: null, model: "gateway/fix-model", timeout_s: 1800 });
   });
 
   it("role 的兼容别名 agentRole 同样生效", async () => {
     const d = tmpdir();
+    writeFakeOmp(d, "node -e \"console.log('done')\"");
     const cfg = makeConfig({ agents: { roles: { implementation: { timeout_s: 600 } }, problems: [] } });
     const events: Array<Record<string, unknown>> = [];
-    await runToleratingSpawnFailure(() => new PiAgent(cfg).run({
+    await withFakeOmpOnPath(d, () => runToleratingSpawnFailure(() => new OmpAgent(cfg).run({
       prompt: "x", repoDir: d, agentRole: "implementation",
       onAudit: (event) => events.push(event),
-    }));
+    })));
     expect(events.find((event) => event.kind === "agent_input"))
       .toMatchObject({ role: "implementation", model: "gateway/fix-model", timeout_s: 600 });
   });
@@ -468,7 +472,7 @@ describe("worker 调用点角色标注", () => {
       spyAgentRun(async (opts) => {
         if (opts.role !== "coordinator") calls.push(opts as unknown as Record<string, unknown>);
         if (calls.length === 1) {
-          throw new AgentTimeoutError("Agent 调用超时(1800s): pi", "工具 read: Login.ts");
+          throw new AgentTimeoutError("Agent 调用超时(1800s): omp", "工具 read: Login.ts");
         }
         if (calls.length === 2) return makeInvestigation("project:Login.ts");
         return makeResult({ changed_files: ["project:Login.ts"], summary: "完成修复" });
@@ -533,7 +537,7 @@ describe("worker 调用点角色标注", () => {
     expect(w.store.getJob(bug.id)?.agent_state).toBe("review_pending");
   });
 
-  it("Reviewer 没有角色模型时只用 pi.provider 默认模型：调用、审计与尝试元数据三者一致", async () => {
+  it("Reviewer 没有角色模型时只用 omp.provider 默认模型：调用、审计与尝试元数据三者一致", async () => {
     const repo = tmpdir();
     fs.writeFileSync(path.join(repo, "Login.ts"), "export const login = true;\n");
     // review 段只保留 enabled/max_fix_rounds：旧的 review.model 已不是 Config 的一部分。
@@ -563,7 +567,7 @@ describe("worker 调用点角色标注", () => {
 
     await w.processBug(bug);
 
-    // 无角色模型 → pi.provider 默认（gateway/fix-model）；Reviewer 不接受任何其它入口。
+    // 无角色模型 → omp.provider 默认（gateway/fix-model）；Reviewer 不接受任何其它入口。
     expect(calls[2].model).toBe("gateway/fix-model");
     const attempt = w.store.audit.attempts(bug.id).at(-1)!;
     expect(attempt.events.find((event: { kind: string }) => event.kind === "review_input")!
@@ -607,7 +611,7 @@ describe("coordinator 角色调用点", () => {
     const calls: Array<Record<string, unknown>> = [];
     let coordinatorCalls = 0;
     // 本用例要断言 coordinator 自己收到什么参数，所以不用 spyAgentRun（它会把 coordinator 调用短路）。
-    vi.spyOn(PiAgent.prototype, "run").mockImplementation(async (opts) => {
+    vi.spyOn(OmpAgent.prototype, "run").mockImplementation(async (opts) => {
       calls.push(opts as unknown as Record<string, unknown>);
       if (opts.role === "coordinator") {
         coordinatorCalls += 1;
@@ -656,7 +660,7 @@ describe("coordinator 角色调用点", () => {
 
   it("plan 失败（超时 / 非法 JSON / provider 400）降级：调查照常执行，prompt 里没有建议段", async () => {
     const provider400 = new ProviderUnavailableError(
-      "Pi provider error: 400 maxOutputTokens value of 131072 but the supported range is from 1 to 65537",
+      "OMP provider error: 400 maxOutputTokens value of 131072 but the supported range is from 1 to 65537",
       "transient",
     );
     for (const failure of [new AgentTimeoutError("coordinator 超时", ""), provider400, null]) {
@@ -668,7 +672,7 @@ describe("coordinator 角色调用点", () => {
       const bug = makeBug();
       let planSeen = false;
       const calls: Array<Record<string, unknown>> = [];
-      vi.spyOn(PiAgent.prototype, "run").mockImplementation(async (opts) => {
+      vi.spyOn(OmpAgent.prototype, "run").mockImplementation(async (opts) => {
         calls.push(opts as unknown as Record<string, unknown>);
         if (opts.role === "coordinator") {
           if (!planSeen) {
@@ -706,7 +710,7 @@ describe("coordinator 角色调用点", () => {
     stubP4({ openedSequence: [[], editedLogin] });
     const bug = makeBug();
     let planSeen = false;
-    vi.spyOn(PiAgent.prototype, "run").mockImplementation(async (opts) => {
+    vi.spyOn(OmpAgent.prototype, "run").mockImplementation(async (opts) => {
       if (opts.role === "coordinator") {
         if (!planSeen) { planSeen = true; return makeResult({ raw_output: planJson() }); }
         throw new AgentTimeoutError("coordinator 汇总超时", "");
@@ -740,7 +744,7 @@ describe("coordinator 角色调用点", () => {
     const bug = makeBug();
     let planSeen = false;
     let reviewSeen = false;
-    vi.spyOn(PiAgent.prototype, "run").mockImplementation(async (opts) => {
+    vi.spyOn(OmpAgent.prototype, "run").mockImplementation(async (opts) => {
       if (opts.role === "coordinator") {
         if (!planSeen) { planSeen = true; return makeResult({ raw_output: planJson() }); }
         // 事实是「验证未通过 + 评审未通过」，coordinator 却自称一切通过且文件更多
@@ -786,7 +790,7 @@ describe("coordinator 角色调用点", () => {
     stubP4({ openedSequence: [[], editedLogin] });
     const bug = makeBug();
     const roles: Array<string | undefined> = [];
-    vi.spyOn(PiAgent.prototype, "run").mockImplementation(async (opts) => {
+    vi.spyOn(OmpAgent.prototype, "run").mockImplementation(async (opts) => {
       roles.push(opts.role);
       return roles.filter((role) => role !== "coordinator").length === 1
         ? makeInvestigation("project:Login.ts")
@@ -811,9 +815,9 @@ describe("coordinator 角色调用点", () => {
     stubP4();
     const bug = makeBug();
     const roles: Array<string | undefined> = [];
-    vi.spyOn(PiAgent.prototype, "run").mockImplementation(async (opts) => {
+    vi.spyOn(OmpAgent.prototype, "run").mockImplementation(async (opts) => {
       roles.push(opts.role);
-      if (opts.role === "coordinator") throw new AgentCancelledError("Agent 调用被人工取消: pi");
+      if (opts.role === "coordinator") throw new AgentCancelledError("Agent 调用被人工取消: omp");
       return makeInvestigation("project:Login.ts");
     });
 
@@ -863,12 +867,12 @@ describe("管理台当前阶段与阶段模型", () => {
     const bug = makeBug();
     const stages: Array<Record<string, unknown>> = [];
     const recordStage = (): Record<string, unknown> => ({ ...w.status().current_stage as Record<string, unknown> });
-    // worker 不显式传 model，由 PiAgent.run 按「显式 model > agents.roles.<role> > pi.provider 默认」解析；
+    // worker 不显式传 model，由 OmpAgent.run 按「显式 model > agents.roles.<role> > omp.provider 默认」解析；
     // run 被 mock 掉，这里按同一顺序还原「真实会调用的模型」。
     const calledModel = (opts: { role?: string; model?: unknown }): string =>
       String(opts.model ?? "").trim()
       || (opts.role ? agentRoleModel(w.config, opts.role as AgentRole) : "")
-      || effectivePiModel(w.config.pi);
+      || effectiveOmpModel(w.config.omp);
     spyAgentRun(async (opts) => {
       if (opts.role !== "coordinator") stages.push({ ...recordStage(), role: opts.role, model_arg: calledModel(opts) });
       if (stages.length === 1) return makeInvestigation("project:Login.ts");
@@ -907,7 +911,7 @@ describe("管理台当前阶段与阶段模型", () => {
     expect(await w.bugDetailForWeb(bug.id)).not.toHaveProperty("current_stage");
   });
 
-  it("无角色覆盖时阶段模型回落 pi.provider 默认模型", async () => {
+  it("无角色覆盖时阶段模型回落 omp.provider 默认模型", async () => {
     const repo = tmpdir();
     fs.writeFileSync(path.join(repo, "Login.ts"), "export const login = true;\n");
     const w = makeWorker(repo, { agents: { roles: { coordinator: { model: "" } }, problems: [] } });
@@ -939,7 +943,7 @@ describe("管理台当前阶段与阶段模型", () => {
     });
     const bug = makeBug();
     const seen: Array<Record<string, unknown>> = [];
-    vi.spyOn(PiAgent.prototype, "run").mockImplementation(async (opts) => {
+    vi.spyOn(OmpAgent.prototype, "run").mockImplementation(async (opts) => {
       const stage = w.status().current_stage as Record<string, unknown>;
       seen.push({
         role: opts.role, stage: stage.current_stage,
@@ -1013,7 +1017,7 @@ describe("管理台当前阶段与阶段模型", () => {
       // recovery 收尾：阶段标签仍是「只读调查」，角色与模型都已切到真正在跑的 recovery
       ["recovery", "investigation", "只读调查", "recovery", "gateway/recovery-model"],
       // 收尾结束回到实施阶段：角色还原为实施角色（不是残留的 recovery）；
-      // 本用例未配置 implementation 模型，因此回落 pi.provider 默认模型
+      // 本用例未配置 implementation 模型，因此回落 omp.provider 默认模型
       ["implementation", "implementation", "实施编码", "implementation", "gateway/fix-model"],
     ]);
     expect(w.status().current_stage).toMatchObject({ current_stage: null, current_role: null, current_model: "" });
@@ -1059,7 +1063,7 @@ describe("管理台当前阶段与阶段模型", () => {
       ["investigation", "investigation", "只读调查", "gateway/inv-model"],
       // 补充核查达预算后的 recovery 收尾：阶段标签不变，模型切到真正在跑的 recovery 模型
       ["recovery", "investigation", "只读调查", "gateway/recovery-model"],
-      // 收尾结束进入实施阶段：模型还原为实施阶段模型（未配置 implementation，回落 pi.provider 默认模型）
+      // 收尾结束进入实施阶段：模型还原为实施阶段模型（未配置 implementation，回落 omp.provider 默认模型）
       ["implementation", "implementation", "实施编码", "gateway/fix-model"],
     ]);
     expect(w.status().current_stage).toMatchObject({ current_stage: null, current_model: "" });
@@ -1067,7 +1071,7 @@ describe("管理台当前阶段与阶段模型", () => {
 });
 
 // ---------------------------------------------------------------------------
-// 展示口径：实际调用模型（审计 agent_input） vs 默认回退模型（pi.provider）
+// 展示口径：实际调用模型（审计 agent_input） vs 默认回退模型（omp.provider）
 // ---------------------------------------------------------------------------
 describe("任务详情的模型口径", () => {
   it("actual_models 只来自审计 agent_input：按 role+model 去重计数，不拿默认回退模型充数", async () => {
@@ -1075,7 +1079,7 @@ describe("任务详情的模型口径", () => {
       agents: { roles: { investigation: { model: "inv-model" } }, problems: [] },
     });
     const bug = makeBug();
-    w.store.upsertJob(bug, { agent_state: "candidate", agent: "pi", model: "gateway/fix-model" });
+    w.store.upsertJob(bug, { agent_state: "candidate", agent: "omp", model: "gateway/fix-model" });
     stubMyBugs(w, [bug]);
     const attemptId = w.store.audit.begin({
       bug_id: bug.id, workspace_id: "111", input: {}, metadata: { default_model: "gateway/fix-model" },
@@ -1115,7 +1119,7 @@ describe("任务详情的模型口径", () => {
   it("没有审计记录时 actual_models 为空数组：不声称任何模型被调用过", async () => {
     const w = makeWorker(tmpdir());
     const bug = makeBug();
-    w.store.upsertJob(bug, { agent_state: "candidate", agent: "pi", model: "gateway/fix-model" });
+    w.store.upsertJob(bug, { agent_state: "candidate", agent: "omp", model: "gateway/fix-model" });
     stubMyBugs(w, [bug]);
 
     const detail = (await w.bugDetailForWeb(bug.id))!;
@@ -1123,13 +1127,14 @@ describe("任务详情的模型口径", () => {
     expect(detail.default_model).toBe("gateway/fix-model");
   });
 
-  it("真实 PiAgent 的 agent_input（spawn 之前落库）就是 actual_models 的来源", async () => {
+  it("真实 OmpAgent 的 agent_input（spawn 之前落库）就是 actual_models 的来源", async () => {
     const d = tmpdir();
+    writeFakeOmp(d, "node -e \"console.log('done')\"");
     const roles = { roles: { investigation: { model: "inv-model" } }, problems: [] };
     const events: Array<Record<string, unknown>> = [];
-    await runToleratingSpawnFailure(() => new PiAgent(makeConfig({ agents: roles })).run({
+    await withFakeOmpOnPath(d, () => runToleratingSpawnFailure(() => new OmpAgent(makeConfig({ agents: roles })).run({
       prompt: "x", repoDir: d, role: "investigation", onAudit: (event) => events.push(event),
-    }));
+    })));
     const input = events.find((event) => event.kind === "agent_input")!;
     // 本沙箱禁止带管道 stdio 的子进程，spawn 会失败；但 agent_input 在 spawn 之前就已产生。
     expect(input).toMatchObject({ role: "investigation", model: "gateway/inv-model" });

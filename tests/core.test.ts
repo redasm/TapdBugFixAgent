@@ -7,6 +7,7 @@ import path from "node:path";
 import { execFileSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import Database from "better-sqlite3";
+import yaml from "js-yaml";
 
 import { bugFromDict, dumps } from "../src/models.js";
 import type { AgentResult, Bug } from "../src/models.js";
@@ -35,15 +36,15 @@ import {
   CommandExecutionGuard,
   WriteProgressGuard,
   isFileWriteToolCall,
-  PiAgent,
+  OmpAgent,
   ProviderUnavailableError,
   classifyProviderFailure,
-  effectivePiModel,
-  ensurePiModels,
+  effectiveOmpModel,
+  ensureOmpModels,
   extractFinalJson,
   extractFinalText,
-  extractPiProviderError,
-  piRecoveryTrace,
+  extractOmpProviderError,
+  ompRecoveryTrace,
   formatRetryEvidence,
   progressFromLine,
   resultFromOutput,
@@ -167,7 +168,7 @@ function makeConfig(): Config {
     exclude_status: ["resolved", "closed", "rejected"],
     priority_weight: { ...DEFAULT_PRIORITY_WEIGHT },
     workspaces: [],
-    pi: { provider: undefined },
+    omp: { provider: undefined },
     p4: {},
     web: {},
     tapd: {},
@@ -315,12 +316,16 @@ priority_weight:
     expect(cfg.priority_weight["低"]).toBe(1);
   });
 
-  it("loadConfig 拒绝旧 pi.model 字段", () => {
+  it("loadConfig 拒绝旧 pi 段与旧 omp.model 字段", () => {
     const dir = tmpdir();
+    const legacyPiPath = path.join(dir, "legacy-pi.yaml");
+    fs.writeFileSync(legacyPiPath, "pi:\n  provider:\n    base_url: https://gateway.example.com\n", "utf-8");
+    expect(() => loadConfig(legacyPiPath)).toThrow(/不再支持的配置字段.*pi/);
+
     const cfgPath = path.join(dir, "c.yaml");
     fs.writeFileSync(
       cfgPath,
-      `pi:
+      `omp:
   model: "custom/legacy"
   provider:
     id: "custom"
@@ -331,15 +336,15 @@ priority_weight:
 `,
       "utf-8",
     );
-    expect(() => loadConfig(cfgPath)).toThrow(/不再支持的配置字段.*pi\.model/);
+    expect(() => loadConfig(cfgPath)).toThrow(/不再支持的配置字段.*omp\.model/);
   });
 
-  it("loadConfig 解析 pi.skill_dirs（团队共享 skill 目录）", () => {
+  it("loadConfig 解析 omp.skill_dirs（团队共享 skill 目录）", () => {
     const dir = tmpdir();
     const cfgPath = path.join(dir, "c.yaml");
     fs.writeFileSync(
       cfgPath,
-      `pi:
+      `omp:
   skill_dirs:
     - ".agents/skills"
     - "D:/shared/skills"
@@ -347,7 +352,7 @@ priority_weight:
       "utf-8",
     );
     const cfg = loadConfig(cfgPath);
-    expect(cfg.pi.skill_dirs).toEqual([".agents/skills", "D:/shared/skills"]);
+    expect(cfg.omp.skill_dirs).toEqual([".agents/skills", "D:/shared/skills"]);
   });
 
   it("loadConfig 解析项目下的多个 Git 附加目录", () => {
@@ -402,15 +407,15 @@ priority_weight:
   });
 });
 
-describe("Pi 模型和执行守卫", () => {
+describe("OMP 模型和执行守卫", () => {
   it("Reviewer 模型只认 agents.roles.review.model，裸模型名自动继承 provider 前缀", () => {
     const cfg = makeConfig();
-    cfg.pi.provider = {
+    cfg.omp.provider = {
       id: "custom", base_url: "https://example.test", api_key_env: "TEST_KEY",
       auth_header: true, model_id: "deepseek-v4-pro", reasoning: true,
       context_window: 1000000, max_tokens: 32000,
     };
-    // 未配置角色模型：Reviewer 用 pi.provider 默认模型
+    // 未配置角色模型：Reviewer 用 omp.provider 默认模型
     expect(reviewerModel(cfg)).toBe("custom/deepseek-v4-pro");
     // 旧的 review.model 已不是 Config 字段：写进去也不会生效
     (cfg.review as unknown as Record<string, unknown>).model = "legacy/review-model";
@@ -421,7 +426,7 @@ describe("Pi 模型和执行守卫", () => {
     expect(reviewerModel(cfg)).toBe("other/model");
   });
 
-  it("Pi 调查守卫阻止重复命令和超出命令预算", () => {
+  it("OMP 调查守卫阻止重复命令和超出命令预算", () => {
     const repeated = new CommandExecutionGuard(10, 2);
     repeated.observe("rg -n Foo Source");
     repeated.observe("  RG   -n foo source ");
@@ -769,7 +774,7 @@ describe("settings overrides", () => {
       const cfgPath = path.join(dir, "c.yaml");
       fs.writeFileSync(
         cfgPath,
-        `pi:
+        `omp:
   provider:
     id: custom
     base_url: "https://base.example.com"
@@ -783,7 +788,7 @@ p4:
       const ovPath = path.join(dir, "ov.yaml");
       fs.writeFileSync(
         ovPath,
-        `pi:
+        `omp:
   provider:
     base_url: "https://override.example.com"
     model_id: "from-override"
@@ -793,9 +798,9 @@ p4:
         "utf-8",
       );
       const cfg = loadConfig(cfgPath, "NO_SUCH_ENV_FILE.env", ovPath);
-      expect(cfg.pi.provider?.base_url).toBe("https://override.example.com");
-      expect(cfg.pi.provider?.model_id).toBe("from-override");
-      expect(cfg.pi.provider?.id).toBe("custom"); // 未覆盖字段保留
+      expect(cfg.omp.provider?.base_url).toBe("https://override.example.com");
+      expect(cfg.omp.provider?.model_id).toBe("from-override");
+      expect(cfg.omp.provider?.id).toBe("custom"); // 未覆盖字段保留
       expect(cfg.p4.port).toBe("override:1666");
       expect(cfg.p4.user).toBe("u"); // 未覆盖字段保留
     } finally {
@@ -808,23 +813,23 @@ p4:
 
   it("applySettingsOverrides 直接改运行中 config（web POST 路径）", () => {
     const cfg = makeConfig();
-    cfg.pi.provider = { id: "custom", base_url: "https://old", model_id: "m1" };
+    cfg.omp.provider = { id: "custom", base_url: "https://old", model_id: "m1" };
     applySettingsOverrides(cfg, {
-      pi: { provider: { model_id: "m2" } },
+      omp: { provider: { model_id: "m2" } },
       p4: { client: "new-client" },
     });
-    expect(cfg.pi.provider?.model_id).toBe("m2");
-    expect(cfg.pi.provider?.base_url).toBe("https://old"); // 未提供字段保留
+    expect(cfg.omp.provider?.model_id).toBe("m2");
+    expect(cfg.omp.provider?.base_url).toBe("https://old"); // 未提供字段保留
     expect(cfg.p4.client).toBe("new-client");
   });
 
-  it("设置覆盖只作用于评审开关/轮数与 Pi 模型；旧 review.model 不再被合并", () => {
+  it("设置覆盖只作用于评审开关/轮数与 OMP 模型；旧 review.model 不再被合并", () => {
     const cfg = makeConfig();
     applySettingsOverrides(cfg, {
-      pi: { provider: { id: "test", model_id: "fix-model" } },
+      omp: { provider: { id: "test", model_id: "fix-model" } },
       review: { enabled: true, max_fix_rounds: 2 },
     });
-    expect(effectivePiModel(cfg.pi)).toBe("test/fix-model");
+    expect(effectiveOmpModel(cfg.omp)).toBe("test/fix-model");
     expect(cfg.review).toEqual({ enabled: true, max_fix_rounds: 2 });
     // 评审模型统一走角色入口：设置里给旧字段也不会生效
     applySettingsOverrides(cfg, { review: { model: "review-model" } } as never);
@@ -838,15 +843,15 @@ p4:
     const dir = tmpdir();
     const p = path.join(dir, "ov.yaml");
     saveSettingsOverrides({ p4: { port: "a:1666" } }, p);
-    saveSettingsOverrides({ pi: { provider: { model_id: "m" } } }, p);
+    saveSettingsOverrides({ omp: { provider: { model_id: "m" } } }, p);
     const ov = readSettingsOverrides(p);
     expect(ov?.p4?.port).toBe("a:1666");
-    expect(ov?.pi?.provider?.model_id).toBe("m");
+    expect(ov?.omp?.provider?.model_id).toBe("m");
     // 写出的 YAML 可再被 loadConfig 读回
     const cfg = makeConfig();
     applySettingsOverrides(cfg, readSettingsOverrides(p));
     expect(cfg.p4.port).toBe("a:1666");
-    expect(cfg.pi.provider?.model_id).toBe("m");
+    expect(cfg.omp.provider?.model_id).toBe("m");
   });
 
   it("null/空值不覆盖（密钥留空保持原样）", () => {
@@ -924,9 +929,9 @@ describe("state", () => {
     const store = new StateStore(path.join(d, "t.db"));
     try {
       const bug = makeBug();
-      store.upsertJob(bug, { agent_state: "in_progress", agent: "pi", model: "claude-sonnet-5" });
+      store.upsertJob(bug, { agent_state: "in_progress", agent: "omp", model: "claude-sonnet-5" });
       const job = store.getJob(bug.id);
-      expect(job?.agent).toBe("pi");
+      expect(job?.agent).toBe("omp");
       expect(job?.model).toBe("claude-sonnet-5");
     } finally {
       store.close();
@@ -1679,7 +1684,7 @@ describe("agent parsing", () => {
     expect(extractFinalText(lines)).toBe("修复完成");
   });
 
-  it("Pi provider 报错时不从 user prompt 回显解析 FINAL_RESULT 示例", () => {
+  it("OMP provider 报错时不从 user prompt 回显解析 FINAL_RESULT 示例", () => {
     const prompt = 'FINAL_RESULT: {"repair_contract":{"acceptance_cases":[{"given":"已进入目标功能","when":"触发工单操作","then":"返回预期结果且不再出现目标异常","source_refs":["evidence:0"]}],"preserved_behaviors":["正常输入继续完成原业务操作"],"domain_facts":[{"concept":"操作状态","meaning":"本次操作的业务结果","source_refs":["evidence:0"]}],"reuse_options":[{"symbol":"目标操作入口","action":"reuse","reason":"沿用原入口及错误处理路径"}],"open_questions":[]},"root_cause":"根因","planned_files":["project:相对路径"]}';
     const lines = [
       JSON.stringify({ type: "message_end", message: { role: "user", content: [{ type: "text", text: prompt }] } }),
@@ -1697,11 +1702,11 @@ describe("agent parsing", () => {
     ];
 
     expect(extractFinalText(lines)).toBe("");
-    expect(extractPiProviderError(lines)).toBe("Connection error.");
+    expect(extractOmpProviderError(lines)).toBe("Connection error.");
     expect(resultFromOutput(extractFinalText(lines), 1).changed_files).toEqual([]);
   });
 
-  it("Pi provider 自动重试后成功时忽略早先的错误事件", () => {
+  it("OMP provider 自动重试后成功时忽略早先的错误事件", () => {
     const lines = [
       JSON.stringify({
         type: "agent_end",
@@ -1714,7 +1719,7 @@ describe("agent parsing", () => {
       }),
     ];
 
-    expect(extractPiProviderError(lines)).toBeUndefined();
+    expect(extractOmpProviderError(lines)).toBeUndefined();
     expect(extractFinalText(lines)).toBe("ok");
   });
 
@@ -1726,8 +1731,8 @@ describe("agent parsing", () => {
     expect(msg).toContain("foo");
   });
 
-  it("progress_from_message_update（pi 真实形状）", () => {
-    // pi 的 message_update 事件：文本增量在 assistantMessageEvent.delta，累计全文在 message.content
+  it("progress_from_message_update（omp 真实形状）", () => {
+    // omp 的 message_update 事件：文本增量在 assistantMessageEvent.delta，累计全文在 message.content（可选）
     const line = JSON.stringify({
       type: "message_update",
       message: { content: [{ type: "text", text: "分析中" }] },
@@ -1748,19 +1753,18 @@ describe("agent parsing", () => {
 });
 
 // ---------------------------------------------------------------------------
-// PiAgent 子进程：超时 / 取消 / 流式（仅验证本地 fake pi 行为，不调真实 pi）
+// OmpAgent 子进程：超时 / 取消 / 流式（仅验证本地 fake omp 行为，不调真实 omp）
 // ---------------------------------------------------------------------------
-function writeFakePi(dir: string, body: string): void {
+function writeFakeOmp(dir: string, body: string): void {
   if (process.platform === "win32") {
-    // cmd shim：与真实 npm 全局安装的 pi.cmd 相同机制（shell:true 经 cmd 执行）
-    fs.writeFileSync(path.join(dir, "pi.cmd"), "@echo off\r\n" + body + "\r\n");
+    fs.writeFileSync(path.join(dir, "omp.cmd"), "@echo off\r\n" + body + "\r\n");
   } else {
-    fs.writeFileSync(path.join(dir, "pi"), "#!/bin/sh\n" + body + "\n");
-    fs.chmodSync(path.join(dir, "pi"), 0o755);
+    fs.writeFileSync(path.join(dir, "omp"), "#!/bin/sh\n" + body + "\n");
+    fs.chmodSync(path.join(dir, "omp"), 0o755);
   }
 }
 
-function withFakePiOnPath(dir: string, fn: () => Promise<void>): Promise<void> {
+function withFakeOmpOnPath(dir: string, fn: () => Promise<void>): Promise<void> {
   const orig = process.env.PATH;
   process.env.PATH = dir + path.delimiter + (orig ?? "");
   return fn().finally(() => {
@@ -1768,46 +1772,50 @@ function withFakePiOnPath(dir: string, fn: () => Promise<void>): Promise<void> {
   });
 }
 
-/** 用现成的 fake pi shim 机制跑一个本地 node 脚本（不引入真实 pi / 模型 / p4 依赖）。 */
-function writeFakePiScript(dir: string, name: string, source: string): void {
+/** 用现成的 fake omp shim 机制跑一个本地 node 脚本（不引入真实 omp / 模型 / p4 依赖）。 */
+function writeFakeOmpScript(dir: string, name: string, source: string): void {
   const script = path.join(dir, name);
   fs.writeFileSync(script, source);
-  writeFakePi(dir, `node "${script}"`);
+  writeFakeOmp(dir, `node "${script}"`);
 }
 
-/** 进度行统一形如 `[pi#<调用ID>] 原文`：断言每行都带标签、同一次调用标签一致，
+/** 进度行统一形如 `[omp#<调用ID>] 原文`：断言每行都带标签、同一次调用标签一致，
  *  返回该调用的标签与去掉标签后的原文（原文主要子串保持可见，便于 UI/既有断言复用）。 */
-const PI_CALL_TAG_RE = /^\[pi#[0-9a-z]+-[0-9a-z]{4}\] /;
-function splitPiCallTag(progress: string[]): { tag: string; text: string[] } {
+const OMP_CALL_TAG_RE = /^\[omp#[0-9a-z]+-[0-9a-z]{4}\] /;
+function splitOmpCallTag(progress: string[]): { tag: string; text: string[] } {
   const tags = new Set(progress.map((msg) => {
-    const matched = PI_CALL_TAG_RE.exec(msg);
+    const matched = OMP_CALL_TAG_RE.exec(msg);
     expect(matched, `进度行缺少调用关联标签: ${msg}`).not.toBeNull();
     return matched![0].trim();
   }));
   expect(tags.size).toBe(1);
-  return { tag: [...tags][0], text: progress.map((msg) => msg.replace(PI_CALL_TAG_RE, "")) };
+  return { tag: [...tags][0], text: progress.map((msg) => msg.replace(OMP_CALL_TAG_RE, "")) };
 }
 
 /** 新增的纯诊断行（PID / 首个事件），不属于原有进度契约。 */
-const isPiDiagnosticLine = (line: string): boolean =>
-  line.startsWith("Pi: 已启动子进程") || line.startsWith("Pi 首个事件:");
+const isOmpDiagnosticLine = (line: string): boolean =>
+  line.startsWith("OMP: 已启动子进程") || line.startsWith("OMP 首个事件:");
 
-describe("PiAgent 子进程控制", () => {
-  it("调查收尾显式空工具列表禁用全部 Pi 工具", async () => {
+describe("OmpAgent 子进程控制", () => {
+  it("调查收尾显式空工具列表禁用全部 OMP 工具，且不与 --extension 联用", async () => {
     const d = tmpdir();
     const script = path.join(d, "args.cjs");
     fs.writeFileSync(script, "require('fs').writeFileSync('args.txt',JSON.stringify(process.argv.slice(2))); console.log('done');");
-    writeFakePi(d, process.platform === "win32" ? `node "${script}" %*` : `node "${script}" "$@"`);
-    await withFakePiOnPath(d, async () => {
-      await new PiAgent(makeConfig()).run({ prompt: "收尾", repoDir: d, timeoutS: 60, tools: [], thinkingLevel: "off" });
+    writeFakeOmp(d, process.platform === "win32" ? `node "${script}" %*` : `node "${script}" "$@"`);
+    await withFakeOmpOnPath(d, async () => {
+      await new OmpAgent(makeConfig()).run({
+        prompt: "收尾", repoDir: d, timeoutS: 60, tools: [], thinkingLevel: "off",
+        media: [{ kind: "image", url: "https://example.test/a.png", label: "a.png" }],
+      });
     });
     const args = JSON.parse(fs.readFileSync(path.join(d, "args.txt"), "utf8"));
     expect(args).toContain("--no-tools");
+    expect(args).not.toContain("--extension");
     expect(args[args.indexOf("--thinking") + 1]).toBe("off");
   });
 
   it("恢复轨迹保留多条完整证据，不混入用户示例和巨型增量事件", () => {
-    const trace = piRecoveryTrace([
+    const trace = ompRecoveryTrace([
       { type: "message_end", message: { role: "user", content: [{ type: "text", text: "FINAL_RESULT: 用户示例" }] } },
       { type: "tool_execution_start", toolName: "read", args: { path: "Map.ts" } },
       { type: "tool_execution_end", toolName: "read", result: { content: [{ type: "text", text: "代码证据" }] } },
@@ -1820,7 +1828,8 @@ describe("PiAgent 子进程控制", () => {
     expect(trace).not.toContain("用户示例");
     expect(trace.length).toBeLessThan(1000);
   });
-  it("Pi 进程 exit=0 但 provider stopReason=error 时按基础设施失败处理", async () => {
+
+  it("OMP 进程 exit=0 但 provider stopReason=error 时按基础设施失败处理", async () => {
     const d = tmpdir();
     const script = path.join(d, "provider-error.cjs");
     fs.writeFileSync(script, `console.log(JSON.stringify({
@@ -1830,18 +1839,18 @@ describe("PiAgent 子进程控制", () => {
         { role: "assistant", content: [], stopReason: "error", errorMessage: "max_tokens 参数非法" },
       ],
     }));`);
-    writeFakePi(d, `node "${script}"`);
-    const agent = new PiAgent(makeConfig());
+    writeFakeOmp(d, `node "${script}"`);
+    const agent = new OmpAgent(makeConfig());
 
-    await withFakePiOnPath(d, async () => {
+    await withFakeOmpOnPath(d, async () => {
       await expect(agent.run({ prompt: "x", repoDir: d, timeoutS: 60 }))
         .rejects.toThrow(/max_tokens 参数非法/);
     });
   });
 
-  it("只读调查统一挂载所有 Pi MCP 并限制为各自只读工具", async () => {
+  it("只读调查统一挂载所有 OMP MCP 并限制为各自只读工具", async () => {
     const d = tmpdir();
-    writeFakePi(d, "echo %* > args.txt & node -e \"console.log('done')\"");
+    writeFakeOmp(d, "echo %* > args.txt & node -e \"console.log('done')\"");
     const cfg = makeConfig();
     cfg.mcp_servers = parseMcpServers({
       unreal_mcp: {
@@ -1856,8 +1865,8 @@ describe("PiAgent 子进程控制", () => {
         read_only_tools: ["lgui_ping"],
       },
     });
-    const agent = new PiAgent(cfg);
-    await withFakePiOnPath(d, async () => {
+    const agent = new OmpAgent(cfg);
+    await withFakeOmpOnPath(d, async () => {
       await agent.run({
         prompt: "x",
         repoDir: d,
@@ -1876,14 +1885,14 @@ describe("PiAgent 子进程控制", () => {
 
   it("显式传空 MCP 列表时不向普通代码 Bug 注入任何 MCP", async () => {
     const d = tmpdir();
-    writeFakePi(d, "echo %* > args.txt & node -e \"console.log('done')\"");
+    writeFakeOmp(d, "echo %* > args.txt & node -e \"console.log('done')\"");
     const cfg = makeConfig();
     cfg.mcp_servers = parseMcpServers({
       chrome_devtools: { command: "node", cwd: "{repo}", read_only_tools: ["list_pages"] },
       unreal_mcp: { command: "python", cwd: "{repo}", read_only_tools: ["ping"] },
     });
-    const agent = new PiAgent(cfg);
-    await withFakePiOnPath(d, async () => {
+    const agent = new OmpAgent(cfg);
+    await withFakeOmpOnPath(d, async () => {
       await agent.run({
         prompt: "x",
         repoDir: d,
@@ -1901,33 +1910,41 @@ describe("PiAgent 子进程控制", () => {
     expect(args).not.toContain("unreal_mcp_ping");
   });
 
-  it("只读阶段通过 --tools 限制为代码浏览工具，并可覆盖评审模型", async () => {
+  it("只读阶段通过 --tools 限制为代码浏览工具（自动过滤 OMP 无效的 ls），支持 --add-dir 与覆盖评审模型", async () => {
     const d = tmpdir();
-    writeFakePi(d, "echo %* > args.txt & node -e \"console.log('done')\"");
-    const agent = new PiAgent(makeConfig());
-    await withFakePiOnPath(d, async () => {
+    const extraDir = tmpdir();
+    const script = path.join(d, "args.cjs");
+    fs.writeFileSync(script, "require('fs').writeFileSync('args.txt',JSON.stringify(process.argv.slice(2))); console.log('done');");
+    writeFakeOmp(d, process.platform === "win32" ? `node "${script}" %*` : `node "${script}" "$@"`);
+    const agent = new OmpAgent(makeConfig());
+    await withFakeOmpOnPath(d, async () => {
       await agent.run({
         prompt: "x",
         repoDir: d,
+        additionalDirs: [extraDir],
         timeoutS: 60,
         tools: ["read", "grep", "find", "ls"],
         model: "custom/reviewer-model",
       });
     });
 
-    const args = fs.readFileSync(path.join(d, "args.txt"), "utf-8");
+    const args: string[] = JSON.parse(fs.readFileSync(path.join(d, "args.txt"), "utf-8"));
     expect(args).toContain("--tools");
-    expect(args).toContain("read,grep,find,ls");
-    expect(args).toContain("--model");
-    expect(args).toContain("custom/reviewer-model");
+    const toolsList = args[args.indexOf("--tools") + 1].split(",");
+    expect(toolsList).toContain("read");
+    expect(toolsList).toContain("grep");
+    expect(toolsList).toContain("find");
+    expect(toolsList).not.toContain("ls");
+    expect(args[args.indexOf("--add-dir") + 1]).toBe(extraDir);
+    expect(args[args.indexOf("--model") + 1]).toBe("custom/reviewer-model");
   });
 
   it("超时杀进程树并抛 AgentRuntimeError", async () => {
     const d = tmpdir();
-    writeFakePi(d, 'node -e "setTimeout(()=>{},120000)"');
-    const agent = new PiAgent(makeConfig());
+    writeFakeOmp(d, 'node -e "setTimeout(()=>{},120000)"');
+    const agent = new OmpAgent(makeConfig());
     const t0 = Date.now();
-    await withFakePiOnPath(d, async () => {
+    await withFakeOmpOnPath(d, async () => {
       await expect(agent.run({ prompt: "x", repoDir: d, timeoutS: 2 })).rejects.toBeInstanceOf(AgentRuntimeError);
     });
     expect(Date.now() - t0).toBeLessThan(20000);
@@ -1935,12 +1952,13 @@ describe("PiAgent 子进程控制", () => {
 
   it("人工取消抛 AgentCancelledError", async () => {
     const d = tmpdir();
-    writeFakePi(d, 'node -e "setTimeout(()=>{},120000)"');
-    const agent = new PiAgent(makeConfig());
+    writeFakeOmp(d, 'node -e "setTimeout(()=>{},120000)"');
+    const agent = new OmpAgent(makeConfig());
     const evt = new CancelEvent();
+    // Real subprocess cancellation relies on the live watchdog timer polling CancelEvent.
     setTimeout(() => evt.set(), 300);
     const t0 = Date.now();
-    await withFakePiOnPath(d, async () => {
+    await withFakeOmpOnPath(d, async () => {
       await expect(
         agent.run({ prompt: "x", repoDir: d, timeoutS: 60, cancelEvent: evt }),
       ).rejects.toBeInstanceOf(AgentCancelledError);
@@ -1950,92 +1968,195 @@ describe("PiAgent 子进程控制", () => {
 
   it("未取消时正常完成", async () => {
     const d = tmpdir();
-    writeFakePi(d, "node -e \"console.log('done')\"");
-    const agent = new PiAgent(makeConfig());
-    await withFakePiOnPath(d, async () => {
+    writeFakeOmp(d, "node -e \"console.log('done')\"");
+    const agent = new OmpAgent(makeConfig());
+    await withFakeOmpOnPath(d, async () => {
       const ar = await agent.run({ prompt: "x", repoDir: d, timeoutS: 60 });
       expect(ar.ok).toBe(true);
       expect(ar.summary).toContain("done");
     });
   });
 
-  it("spawn 参数必须含 --print（非交互模式；缺失会让 pi 进交互挂起、零输出、跑满超时）", async () => {
+  it("spawn 参数含 OMP 无头标志：默认开启原生 LSP，无工具或 enable_lsp=false 时传 --no-lsp", async () => {
     const d = tmpdir();
-    if (process.platform === "win32") {
-      // 用 & 串两段：把收到的参数写到 args.txt，再正常输出一行
-      writeFakePi(d, "echo %* > args.txt & node -e \"console.log('done')\"");
-    } else {
-      writeFakePi(d, "echo \"$@\" > args.txt; node -e \"console.log('done')\"");
-    }
-    const agent = new PiAgent(makeConfig());
-    await withFakePiOnPath(d, async () => {
+    const script = path.join(d, "args.cjs");
+    fs.writeFileSync(script, "require('fs').writeFileSync('args.txt',JSON.stringify(process.argv.slice(2))); console.log('done');");
+    writeFakeOmp(d, process.platform === "win32" ? `node "${script}" %*` : `node "${script}" "$@"`);
+    const agent = new OmpAgent(makeConfig());
+    await withFakeOmpOnPath(d, async () => {
       const ar = await agent.run({ prompt: "x", repoDir: d, timeoutS: 60 });
       expect(ar.ok).toBe(true);
     });
-    const args = fs.readFileSync(path.join(d, "args.txt"), "utf-8");
+    const args: string[] = JSON.parse(fs.readFileSync(path.join(d, "args.txt"), "utf-8"));
     expect(args).toContain("--print");
-    expect(args).toContain("--mode");
+    expect(args[args.indexOf("--mode") + 1]).toBe("json");
+    expect(args).toContain("--no-session");
+    expect(args).toContain("--no-title");
+    expect(args).not.toContain("--no-lsp");
+    expect(args).toContain("--no-pty");
+    expect(args).toContain("--no-extensions");
+    expect(args[args.indexOf("--approval-mode") + 1]).toBe("yolo");
+
+    const noLspCfg = makeConfig();
+    noLspCfg.omp.enable_lsp = false;
+    await withFakeOmpOnPath(d, async () => {
+      await new OmpAgent(noLspCfg).run({ prompt: "x", repoDir: d, timeoutS: 60 });
+    });
+    const noLspArgs: string[] = JSON.parse(fs.readFileSync(path.join(d, "args.txt"), "utf-8"));
+    expect(noLspArgs).toContain("--no-lsp");
   });
 
-  it("团队共享 skill 目录：仓库下存在 .agents/skills / .agent/skills 时逐个 --skill 挂载", async () => {
+  it("只读调查开启 scout 子代理时把 task 加入 --tools，并通过 overlay 禁用全部写权限子代理", async () => {
     const d = tmpdir();
-    // 模拟团队仓库：两种拼法各建一个 skills 目录
+    const script = path.join(d, "capture.cjs");
+    fs.writeFileSync(script, `
+      const fs = require("fs");
+      const args = process.argv.slice(2);
+      fs.writeFileSync("args.txt", JSON.stringify(args));
+      const idx = args.indexOf("--config");
+      if (idx >= 0) fs.writeFileSync("overlay.yml", fs.readFileSync(args[idx + 1], "utf8"));
+      console.log("done");
+    `);
+    writeFakeOmp(d, process.platform === "win32" ? `node "${script}" %*` : `node "${script}" "$@"`);
+    await withFakeOmpOnPath(d, async () => {
+      await new OmpAgent(makeConfig()).run({
+        prompt: "x", repoDir: d, timeoutS: 60,
+        tools: ["read", "grep", "find", "lsp"],
+        sandboxMode: "read-only",
+        enableReadOnlySubagents: true,
+      });
+    });
+    const args: string[] = JSON.parse(fs.readFileSync(path.join(d, "args.txt"), "utf-8"));
+    const toolsList = args[args.indexOf("--tools") + 1].split(",");
+    expect(toolsList).toContain("lsp");
+    expect(toolsList).toContain("task");
+    const overlay = yaml.load(fs.readFileSync(path.join(d, "overlay.yml"), "utf-8")) as {
+      task?: { disabledAgents?: string[]; maxRecursionDepth?: number };
+      async?: { enabled?: boolean };
+    };
+    expect(overlay.task?.disabledAgents).toEqual(["task", "sonic", "reviewer", "security-reviewer"]);
+    expect(overlay.task?.maxRecursionDepth).toBe(1);
+    expect(overlay.async?.enabled).toBe(false);
+  });
+
+  it("提供 sessionDir 时采集 session_id 并支持 --resume；续跑无输出失败时自动回退全新会话", async () => {
+    const d = tmpdir();
+    const sessDir = path.join(d, "sessions");
+    const script = path.join(d, "sess.cjs");
+    fs.writeFileSync(script, `
+      const fs = require("fs");
+      const args = process.argv.slice(2);
+      const runs = fs.existsSync("runs.json") ? JSON.parse(fs.readFileSync("runs.json", "utf8")) : [];
+      runs.push(args);
+      fs.writeFileSync("runs.json", JSON.stringify(runs));
+      if (args.includes("--resume") && args[args.indexOf("--resume") + 1] === "broken-sid") {
+        console.error("corrupt session");
+        process.exit(1);
+      }
+      console.log(JSON.stringify({ type: "session", id: "sess-12345" }));
+      console.log(JSON.stringify({ type: "agent_end", messages: [{ role: "assistant", content: [{ type: "text", text: "ok" }] }] }));
+    `);
+    writeFakeOmp(d, process.platform === "win32" ? `node "${script}" %*` : `node "${script}" "$@"`);
+    const agent = new OmpAgent(makeConfig());
+    await withFakeOmpOnPath(d, async () => {
+      const first = await agent.run({ prompt: "x", repoDir: d, timeoutS: 60, sessionDir: sessDir });
+      expect(first.ok).toBe(true);
+      expect(first.session_id).toBe("sess-12345");
+
+      const recovered = await agent.run({ prompt: "y", repoDir: d, timeoutS: 60, sessionDir: sessDir, resumeSessionId: "broken-sid" });
+      expect(recovered.ok).toBe(true);
+      expect(recovered.session_id).toBe("sess-12345");
+    });
+    const runs: string[][] = JSON.parse(fs.readFileSync(path.join(d, "runs.json"), "utf-8"));
+    expect(runs).toHaveLength(3);
+    expect(runs[0]).toContain("--session-dir");
+    expect(runs[0]).not.toContain("--no-session");
+    expect(runs[1]).toContain("--resume");
+    expect(runs[1][runs[1].indexOf("--resume") + 1]).toBe("broken-sid");
+    expect(runs[2]).not.toContain("--resume");
+  });
+  it("团队共享 skill 目录：仓库下存在 .agents/skills / .agent/skills 时通过 --config overlay 注入 skills.customDirectories", async () => {
+    const d = tmpdir();
     fs.mkdirSync(path.join(d, ".agents", "skills", "team-skill"), { recursive: true });
     fs.mkdirSync(path.join(d, ".agent", "skills"), { recursive: true });
-    writeFakePi(d, "echo %* > args.txt & node -e \"console.log('done')\"");
-    const agent = new PiAgent(makeConfig());
-    await withFakePiOnPath(d, async () => {
+    const script = path.join(d, "capture.cjs");
+    fs.writeFileSync(script, `
+      const fs = require("fs");
+      const args = process.argv.slice(2);
+      fs.writeFileSync("args.txt", JSON.stringify(args));
+      const idx = args.indexOf("--config");
+      if (idx >= 0) fs.writeFileSync("overlay.yml", fs.readFileSync(args[idx + 1], "utf8"));
+      console.log("done");
+    `);
+    writeFakeOmp(d, process.platform === "win32" ? `node "${script}" %*` : `node "${script}" "$@"`);
+    const agent = new OmpAgent(makeConfig());
+    await withFakeOmpOnPath(d, async () => {
       await agent.run({ prompt: "x", repoDir: d, timeoutS: 60 });
     });
-    const args = fs.readFileSync(path.join(d, "args.txt"), "utf-8");
-    expect(args).toContain("--skill");
-    expect(args).toContain(path.join(d, ".agents", "skills"));
-    expect(args).toContain(path.join(d, ".agent", "skills"));
-  });
-
-  it("仓库下没有 .agent(s) 目录时不传 --skill（保持现状，不报错）", async () => {
-    const d = tmpdir();
-    writeFakePi(d, "echo %* > args.txt & node -e \"console.log('done')\"");
-    const agent = new PiAgent(makeConfig());
-    await withFakePiOnPath(d, async () => {
-      await agent.run({ prompt: "x", repoDir: d, timeoutS: 60 });
-    });
-    const args = fs.readFileSync(path.join(d, "args.txt"), "utf-8");
+    const args: string[] = JSON.parse(fs.readFileSync(path.join(d, "args.txt"), "utf-8"));
     expect(args).not.toContain("--skill");
+    expect(args).toContain("--config");
+    const overlay = yaml.load(fs.readFileSync(path.join(d, "overlay.yml"), "utf-8")) as { skills?: { customDirectories?: string[] } };
+    expect(overlay.skills?.customDirectories).toEqual([
+      path.join(d, ".agents", "skills"),
+      path.join(d, ".agent", "skills"),
+    ]);
   });
 
-  it("pi.skill_dirs 配置覆盖默认目录（含绝对路径；存在的默认目录也被排除）", async () => {
+  it("仓库下没有 .agent(s) 目录时不传 --config（保持现状，不报错）", async () => {
+    const d = tmpdir();
+    const script = path.join(d, "args.cjs");
+    fs.writeFileSync(script, "require('fs').writeFileSync('args.txt',JSON.stringify(process.argv.slice(2))); console.log('done');");
+    writeFakeOmp(d, process.platform === "win32" ? `node "${script}" %*` : `node "${script}" "$@"`);
+    const agent = new OmpAgent(makeConfig());
+    await withFakeOmpOnPath(d, async () => {
+      await agent.run({ prompt: "x", repoDir: d, timeoutS: 60 });
+    });
+    const args: string[] = JSON.parse(fs.readFileSync(path.join(d, "args.txt"), "utf-8"));
+    expect(args).not.toContain("--skill");
+    expect(args).not.toContain("--config");
+  });
+
+  it("omp.skill_dirs 配置覆盖默认目录（含绝对路径；存在的默认目录通过 overlay 禁用自动发现而被排除）", async () => {
     const d = tmpdir();
     const custom = tmpdir();
     fs.mkdirSync(custom, { recursive: true });
-    // 两个默认拼法目录都建出来；配置只留 .agents/skills → .agent/skills 即使存在也不得被挂载
     fs.mkdirSync(path.join(d, ".agents", "skills"), { recursive: true });
     fs.mkdirSync(path.join(d, ".agent", "skills"), { recursive: true });
     const cfg = makeConfig();
-    cfg.pi.skill_dirs = [custom, ".agents/skills"];
-    writeFakePi(d, "echo %* > args.txt & node -e \"console.log('done')\"");
-    const agent = new PiAgent(cfg);
-    await withFakePiOnPath(d, async () => {
+    cfg.omp.skill_dirs = [custom, ".agents/skills"];
+    const script = path.join(d, "capture.cjs");
+    fs.writeFileSync(script, `
+      const fs = require("fs");
+      const args = process.argv.slice(2);
+      const idx = args.indexOf("--config");
+      if (idx >= 0) fs.writeFileSync("overlay.yml", fs.readFileSync(args[idx + 1], "utf8"));
+      console.log("done");
+    `);
+    writeFakeOmp(d, process.platform === "win32" ? `node "${script}" %*` : `node "${script}" "$@"`);
+    const agent = new OmpAgent(cfg);
+    await withFakeOmpOnPath(d, async () => {
       await agent.run({ prompt: "x", repoDir: d, timeoutS: 60 });
     });
-    const args = fs.readFileSync(path.join(d, "args.txt"), "utf-8");
-    expect(args).toContain(custom); // 绝对路径原样
-    expect(args).toContain(path.join(d, ".agents", "skills")); // 相对按仓库根解析
-    expect(args).not.toContain(path.join(d, ".agent", "skills")); // 未列入配置 → 被覆盖排除
+    const overlay = yaml.load(fs.readFileSync(path.join(d, "overlay.yml"), "utf-8")) as {
+      skills?: { customDirectories?: string[]; enableAgentsProject?: boolean; enablePiProject?: boolean };
+    };
+    expect(overlay.skills?.enableAgentsProject).toBe(false);
+    expect(overlay.skills?.enablePiProject).toBe(false);
+    expect(overlay.skills?.customDirectories).toEqual([custom, path.join(d, ".agents", "skills")]);
   });
 
-  it("多行 prompt 不被 cmd 拆成碎片（Windows 用 @file 传引用，回归：shell:true 会把含换行的 argv 按换行拆分，pi 只收到第一行碎片、丢失全部 Bug 信息）", async () => {
+  it("多行 prompt 不被 cmd 拆成碎片（Windows 用 @file 传引用）", async () => {
     const d = tmpdir();
     if (process.platform === "win32") {
-      // 用 & 串两段：把收到的参数写到 args.txt，再正常输出一行
-      writeFakePi(d, "echo %* > args.txt & node -e \"console.log('done')\"");
+      writeFakeOmp(d, "echo %* > args.txt & node -e \"console.log('done')\"");
     } else {
-      writeFakePi(d, "echo \"$@\" > args.txt; node -e \"console.log('done')\"");
+      writeFakeOmp(d, "echo \"$@\" > args.txt; node -e \"console.log('done')\"");
     }
-    const agent = new PiAgent(makeConfig());
+    const agent = new OmpAgent(makeConfig());
     const prompt =
       "你是自动修复 Tapd Bug 的编码 Agent。请修复下面的 Bug。\n\n# Bug 信息\n标题: 测试标题\n描述: 测试描述内容\n";
-    await withFakePiOnPath(d, async () => {
+    await withFakeOmpOnPath(d, async () => {
       const ar = await agent.run({ prompt, repoDir: d, timeoutS: 60 });
       expect(ar.ok).toBe(true);
     });
@@ -2043,26 +2164,22 @@ describe("PiAgent 子进程控制", () => {
     expect(args).toContain("--print");
     expect(args).toContain("--mode");
     if (process.platform === "win32") {
-      // Windows：prompt 必须经 @临时文件引用传递，argv 里不能出现被 cmd 拆开的碎片
       expect(args).not.toContain("请修复下面的");
       expect(args).not.toContain("Bug 信息");
       expect(args).toMatch(/@[A-Za-z]:[\\/][^\s]*prompt\.md/);
     } else {
-      // POSIX：直接传参，argv 里应包含完整多行 prompt
       expect(args).toContain("# Bug 信息");
       expect(args).toContain("请修复下面的");
     }
   });
 
-  it("spawn 必须 stdio ignore stdin（否则 pi 的 readPipedStdin 永久等 stdin 'end' 挂死、零输出、跑满超时）", async () => {
+  it("spawn 必须 stdio ignore stdin（否则非 TTY stdin 未关闭会让 omp 一直等待 EOF）", async () => {
     const d = tmpdir();
-    // fake pi 读 stdin：stdin 是 ignore/EOF → 立即 'end' 输出 stdin-eof；
-    // stdin 是没关闭的 pipe → 读不到 end，1.5s 后输出 stdin-still-open。
     const body =
       "node -e \"process.stdin.resume();process.stdin.on('end',()=>{console.log('stdin-eof');process.exit(0)});setTimeout(()=>{console.log('stdin-still-open');process.exit(0)},1500)\"";
-    writeFakePi(d, body);
-    const agent = new PiAgent(makeConfig());
-    await withFakePiOnPath(d, async () => {
+    writeFakeOmp(d, body);
+    const agent = new OmpAgent(makeConfig());
+    await withFakeOmpOnPath(d, async () => {
       const ar = await agent.run({ prompt: "x", repoDir: d, timeoutS: 10 });
       expect(ar.ok).toBe(true);
       expect(ar.summary).toContain("stdin-eof");
@@ -2072,8 +2189,6 @@ describe("PiAgent 子进程控制", () => {
 
   it("逐行回调 onProgress：文本增量合并上报，工具事件逐条透传", async () => {
     const d = tmpdir();
-    // 3 个无换行的短文本增量 + 1 个工具事件：增量应合并（不再逐 token 刷事件表），
-    // 工具事件保持逐条且先冲刷缓冲的文本。事件数据写文件读取，避免 cmd shim 双引号转义问题。
     const lines = [
       { type: "message_update", message: { content: [{ type: "text", text: "line 0" }] }, assistantMessageEvent: { type: "text_delta", delta: "line 0" } },
       { type: "message_update", message: { content: [{ type: "text", text: "line 1" }] }, assistantMessageEvent: { type: "text_delta", delta: "line 1" } },
@@ -2081,10 +2196,10 @@ describe("PiAgent 子进程控制", () => {
       { type: "message_update", message: { content: [{ type: "text", text: "line 2" }] }, assistantMessageEvent: { type: "text_delta", delta: "line 2" } },
     ];
     fs.writeFileSync(path.join(d, "lines.json"), lines.map((l) => JSON.stringify(l)).join("\n") + "\n");
-    writeFakePi(d, "node -e \"require('fs').readFileSync('lines.json','utf8').trim().split(/\\n/).forEach(l=>console.log(l))\"");
-    const agent = new PiAgent(makeConfig());
+    writeFakeOmp(d, "node -e \"require('fs').readFileSync('lines.json','utf8').trim().split(/\\n/).forEach(l=>console.log(l))\"");
+    const agent = new OmpAgent(makeConfig());
     const progress: string[] = [];
-    await withFakePiOnPath(d, async () => {
+    await withFakeOmpOnPath(d, async () => {
       const ar = await agent.run({
         prompt: "x",
         repoDir: d,
@@ -2093,20 +2208,18 @@ describe("PiAgent 子进程控制", () => {
       });
       expect(ar.ok).toBe(true);
     });
-    // 前 2 个增量合并成一条；工具事件单独一条；末尾增量收尾时冲刷
-    // 新增的 PID/首个事件为纯诊断行，单独断言；其余行去掉调用关联标签后与原文逐条一致
-    const { tag, text } = splitPiCallTag(progress);
-    expect(tag).toMatch(/^\[pi#[0-9a-z]+-[0-9a-z]{4}\]$/);
-    expect(text.filter((line) => line.startsWith("Pi: 已启动子进程"))).toHaveLength(1);
-    expect(text.filter((line) => line.startsWith("Pi 首个事件:"))).toEqual([
-      expect.stringMatching(/^Pi 首个事件: type=message_update（距调用开始=\d+ms）$/),
+    const { tag, text } = splitOmpCallTag(progress);
+    expect(tag).toMatch(/^\[omp#[0-9a-z]+-[0-9a-z]{4}\]$/);
+    expect(text.filter((line) => line.startsWith("OMP: 已启动子进程"))).toHaveLength(1);
+    expect(text.filter((line) => line.startsWith("OMP 首个事件:"))).toEqual([
+      expect.stringMatching(/^OMP 首个事件: type=message_update（距调用开始=\d+ms）$/),
     ]);
-    expect(text.filter((line) => !isPiDiagnosticLine(line))).toEqual([
-      "Pi: 准备调用模型 (Pi 默认模型)（sandbox=workspace-write，timeout=60s）",
+    expect(text.filter((line) => !isOmpDiagnosticLine(line))).toEqual([
+      "OMP: 准备调用模型 (OMP 默认模型)（sandbox=workspace-write，timeout=60s）",
       "Agent: line 0line 1",
       "Agent: Bash p4 edit a.ts",
       "Agent: line 2",
-      "Pi: 进程结束（exit=0）",
+      "OMP: 进程结束（exit=0）",
     ]);
   });
 
@@ -2117,71 +2230,69 @@ describe("PiAgent 子进程控制", () => {
       { type: "message_update", assistantMessageEvent: { type: "text_delta", delta: "第二行\n" } },
     ];
     fs.writeFileSync(path.join(d, "lines.json"), lines.map((l) => JSON.stringify(l)).join("\n") + "\n");
-    writeFakePi(d, "node -e \"require('fs').readFileSync('lines.json','utf8').trim().split(/\\n/).forEach(l=>console.log(l))\"");
-    const agent = new PiAgent(makeConfig());
+    writeFakeOmp(d, "node -e \"require('fs').readFileSync('lines.json','utf8').trim().split(/\\n/).forEach(l=>console.log(l))\"");
+    const agent = new OmpAgent(makeConfig());
     const progress: string[] = [];
-    await withFakePiOnPath(d, async () => {
+    await withFakeOmpOnPath(d, async () => {
       await agent.run({ prompt: "x", repoDir: d, timeoutS: 60, onProgress: (m) => progress.push(m) });
     });
-    expect(splitPiCallTag(progress).text.filter((line) => !isPiDiagnosticLine(line))).toEqual([
-      "Pi: 准备调用模型 (Pi 默认模型)（sandbox=workspace-write，timeout=60s）",
+    expect(splitOmpCallTag(progress).text.filter((line) => !isOmpDiagnosticLine(line))).toEqual([
+      "OMP: 准备调用模型 (OMP 默认模型)（sandbox=workspace-write，timeout=60s）",
       "Agent: 第一行",
       "Agent: 第二行",
-      "Pi: 进程结束（exit=0）",
+      "OMP: 进程结束（exit=0）",
     ]);
   });
 
   it("每次调用分配独立关联 ID：本次全部进度行同标签、跨调用不串号，且记录 PID 与首个事件 type（不泄漏 prompt/JSON）", async () => {
     const d = tmpdir();
-    writeFakePiScript(
+    writeFakeOmpScript(
       d,
       "events.cjs",
       'console.log(JSON.stringify({ type: "session", note: "PROMPT_MARKER_9f3" }));'
       + 'console.log(JSON.stringify({ type: "turn_start" }));',
     );
-    const agent = new PiAgent(makeConfig());
+    const agent = new OmpAgent(makeConfig());
     const runs: Array<{ tag: string; text: string[] }> = [];
-    await withFakePiOnPath(d, async () => {
+    await withFakeOmpOnPath(d, async () => {
       for (const prompt of ["第一次调用", "第二次调用 PROMPT_MARKER_9f3"]) {
         const progress: string[] = [];
         const ar = await agent.run({ prompt, repoDir: d, timeoutS: 60, onProgress: (m) => progress.push(m) });
         expect(ar.ok).toBe(true);
-        runs.push(splitPiCallTag(progress));
+        runs.push(splitOmpCallTag(progress));
       }
     });
-    expect(runs[0].tag).toMatch(/^\[pi#[0-9a-z]+-[0-9a-z]{4}\]$/);
-    expect(runs[0].tag).not.toBe(runs[1].tag); // 两次调用可区分
+    expect(runs[0].tag).toMatch(/^\[omp#[0-9a-z]+-[0-9a-z]{4}\]$/);
+    expect(runs[0].tag).not.toBe(runs[1].tag);
     for (const { text } of runs) {
-      const spawnLine = text.find((line) => line.startsWith("Pi: 已启动子进程"));
+      const spawnLine = text.find((line) => line.startsWith("OMP: 已启动子进程"));
       expect(spawnLine).toBeDefined();
-      const pid = /^Pi: 已启动子进程 pid=(\d+)（距调用开始=(\d+)ms/.exec(spawnLine!);
+      const pid = /^OMP: 已启动子进程 pid=(\d+)（距调用开始=(\d+)ms/.exec(spawnLine!);
       expect(pid, `PID 行格式不符: ${spawnLine}`).not.toBeNull();
       expect(Number(pid![1])).toBeGreaterThan(0);
       if (process.platform === "win32") {
-        // Windows 下 shell:true，pid 是 cmd.exe 外壳进程；只声明事实，不冒充 pi Node PID
-        expect(spawnLine).toContain("cmd.exe 外壳 PID，非 pi Node 进程 PID");
+        expect(spawnLine).toContain("cmd.exe 外壳 PID，非 omp 进程 PID");
       }
-      // 首个成功解析的 JSON 事件：只有 type 与相对耗时，没有 JSON 内容
-      expect(text.filter((line) => line.startsWith("Pi 首个事件:"))).toEqual([
-        expect.stringMatching(/^Pi 首个事件: type=session（距调用开始=\d+ms）$/),
+      expect(text.filter((line) => line.startsWith("OMP 首个事件:"))).toEqual([
+        expect.stringMatching(/^OMP 首个事件: type=session（距调用开始=\d+ms）$/),
       ]);
       const joined = text.join("\n");
-      expect(joined).not.toContain("PROMPT_MARKER_9f3"); // 不记录 prompt
-      expect(joined).not.toContain("{"); // 不输出 JSON 内容
+      expect(joined).not.toContain("PROMPT_MARKER_9f3");
+      expect(joined).not.toContain("{");
     }
   });
 
   it("并发两个调用的进度交错时按关联 ID 归属，各自的结束行不串号", async () => {
     const slowDir = tmpdir();
     const fastDir = tmpdir();
-    writeFakePiScript(
+    writeFakeOmpScript(
       slowDir,
       "slow.cjs",
       'console.log(JSON.stringify({ type: "session" }));'
       + 'setTimeout(() => console.log(JSON.stringify({ type: "turn_start" })), 1000);',
     );
-    writeFakePiScript(fastDir, "fast.cjs", 'console.log(JSON.stringify({ type: "turn_start" }));');
-    const agent = new PiAgent(makeConfig());
+    writeFakeOmpScript(fastDir, "fast.cjs", 'console.log(JSON.stringify({ type: "turn_start" }));');
+    const agent = new OmpAgent(makeConfig());
     const progress: string[] = [];
     const origPath = process.env.PATH;
     let fastStart = 0;
@@ -2190,9 +2301,9 @@ describe("PiAgent 子进程控制", () => {
     try {
       process.env.PATH = slowDir + path.delimiter + (origPath ?? "");
       slow = agent.run({ prompt: "slow", repoDir: slowDir, timeoutS: 60, onProgress: (m) => progress.push(m) });
-      // 先等慢调用确认启动（不依赖固定 sleep），保证两个调用确实重叠
       const waitStart = Date.now();
-      while (!progress.some((m) => m.includes("Pi 首个事件"))) {
+      // Real child processes interleave over live stdout streams; wait for the slow child's first event.
+      while (!progress.some((m) => m.includes("OMP 首个事件"))) {
         if (Date.now() - waitStart > 10000) throw new Error("慢调用未在 10s 内产生首个事件");
         await new Promise((resolve) => setTimeout(resolve, 20));
       }
@@ -2202,18 +2313,16 @@ describe("PiAgent 子进程控制", () => {
       expect(fastResult.ok).toBe(true);
     } finally {
       process.env.PATH = origPath;
-      // 断言失败也必须收掉慢调用，避免留下未结束的 fake pi 进程
       if (slow) slowFailure = await slow.then(() => undefined, (error: unknown) => (error instanceof Error ? error : new Error(String(error))));
     }
     if (slowFailure) throw slowFailure;
-    const slowTag = PI_CALL_TAG_RE.exec(progress[0])![0].trim();
-    const fastTag = PI_CALL_TAG_RE.exec(progress[fastStart])![0].trim();
+    const slowTag = OMP_CALL_TAG_RE.exec(progress[0])![0].trim();
+    const fastTag = OMP_CALL_TAG_RE.exec(progress[fastStart])![0].trim();
     expect(slowTag).not.toBe(fastTag);
-    const closes = progress.filter((m) => m.includes("Pi: 进程结束"));
+    const closes = progress.filter((m) => m.includes("OMP: 进程结束"));
     expect(closes).toHaveLength(2);
-    // 交错的两条结束行各自带本调用的标签，可归属，不串号
-    expect(closes.filter((m) => m.includes(slowTag))).toEqual([`${slowTag} Pi: 进程结束（exit=0）`]);
-    expect(closes.filter((m) => m.includes(fastTag))).toEqual([`${fastTag} Pi: 进程结束（exit=0）`]);
+    expect(closes.filter((m) => m.includes(slowTag))).toEqual([`${slowTag} OMP: 进程结束（exit=0）`]);
+    expect(closes.filter((m) => m.includes(fastTag))).toEqual([`${fastTag} OMP: 进程结束（exit=0）`]);
   }, 20000);
 });
 
@@ -2304,12 +2413,12 @@ describe("worker web 合并", () => {
     const bug = makeBug({ id: "1123456780001254287" });
     stubMyBugs(w, [bug]);
     w.store.upsertJob(bug, { agent_state: "in_progress" });
-    w.store.updateJob(bug.id, { agent: "pi", model: "claude-sonnet-5" });
+    w.store.updateJob(bug.id, { agent: "omp", model: "claude-sonnet-5" });
     const rows = await w.listBugsForWeb();
-    expect(rows[0].agent).toBe("pi");
+    expect(rows[0].agent).toBe("omp");
     expect(rows[0].model).toBe("claude-sonnet-5");
     const d = await w.bugDetailForWeb(bug.id);
-    expect(d?.agent).toBe("pi");
+    expect(d?.agent).toBe("omp");
     expect(d?.model).toBe("claude-sonnet-5");
   });
 
@@ -2687,7 +2796,7 @@ describe("worker 控制与取消", () => {
     const limited = makeBug({ id: "1123456780001254292" });
     w.store.upsertJob(timedOut, {
       agent_state: "needs_info",
-      failure_reason: "Agent 调用超时(1800s): pi",
+      failure_reason: "Agent 调用超时(1800s): omp",
       finished_at: "2026-09-03 21:00:00",
     });
     w.store.upsertJob(trulyBlocked, {
@@ -2718,7 +2827,7 @@ describe("worker 控制与取消", () => {
     // 准入层 / 其它 needs_info 原因绝不被迁移
     expect(isLegacyInvestigationNeedsInfo("问题描述过短；缺少复现步骤或可复现信号；缺少预期结果")).toBe(false);
     expect(isLegacyInvestigationNeedsInfo("涉及需人工处理的资源或工具: 协议")).toBe(false);
-    expect(isLegacyInvestigationNeedsInfo("Agent 调用超时(1800s): pi")).toBe(false);
+    expect(isLegacyInvestigationNeedsInfo("Agent 调用超时(1800s): omp")).toBe(false);
     // 不带冒号与正文的同名短语不是旧外壳（旧出口始终是「外壳: 正文」）
     expect(isLegacyInvestigationNeedsInfo("只读 Agent 明确无法定位问题")).toBe(false);
     expect(isLegacyInvestigationNeedsInfo("只读调查无法在无人工确认的情况下继续（不消耗修复尝试次数）: 其它缺口")).toBe(false);
@@ -2867,7 +2976,7 @@ describe("worker 控制与取消", () => {
     stubMyBugs(w, [bug]);
 
     let gotCancel: unknown = null;
-    vi.spyOn(PiAgent.prototype, "run").mockImplementation(async function (
+    vi.spyOn(OmpAgent.prototype, "run").mockImplementation(async function (
       this: unknown,
       opts: { cancelEvent?: CancelEvent },
     ) {
@@ -2908,7 +3017,7 @@ describe("worker 控制与取消", () => {
     stubMyBugs(w, [bug]);
     const oldEvt = w.cancelEvent;
 
-    vi.spyOn(PiAgent.prototype, "run").mockImplementation(async () => {
+    vi.spyOn(OmpAgent.prototype, "run").mockImplementation(async () => {
       await new Promise((r) => setTimeout(r, 80)); // 模拟在跑
       throw new AgentCancelledError("Agent 调用被人工取消");
     });
@@ -2986,7 +3095,7 @@ describe("formatRetryEvidence", () => {
     const text = formatRetryEvidence([{
       attempt: 1,
       at: "2026-09-04 18:11:41",
-      failure_reason: "Error: Agent 调用超时(1800s): pi",
+      failure_reason: "Error: Agent 调用超时(1800s): omp",
       opened_files: [],
       agent_summary: "",
       manual_assets: [],
@@ -3007,7 +3116,7 @@ describe("worker 两阶段修复协议", () => {
     const second = makeBug({ id: "1123456780001234008" });
     stubTapd(w, { addComment: async () => {} } as unknown as FakeTapd);
     let agentCalls = 0;
-    vi.spyOn(PiAgent.prototype, "run").mockImplementation(async () => {
+    vi.spyOn(OmpAgent.prototype, "run").mockImplementation(async () => {
       agentCalls += 1;
       return agentCalls % 2 === 1
         ? makeInvestigation("project:Source/Foo.cpp")
@@ -3046,7 +3155,7 @@ describe("worker 两阶段修复协议", () => {
     const comments: string[] = [];
     stubTapd(w, { addComment: async (_id: string, text: string) => { comments.push(text); } } as unknown as FakeTapd);
     const calls: Array<Record<string, unknown>> = [];
-    vi.spyOn(PiAgent.prototype, "run").mockImplementation(async (opts) => {
+    vi.spyOn(OmpAgent.prototype, "run").mockImplementation(async (opts) => {
       calls.push(opts as unknown as Record<string, unknown>);
       return calls.length === 1
         ? makeInvestigation("engine:Engine/Source/Foo.cpp")
@@ -3097,7 +3206,7 @@ describe("worker 两阶段修复协议", () => {
     stubMyBugs(w, [bug]);
     stubTapd(w, { addComment: async () => {} } as unknown as FakeTapd);
     const calls: Array<Record<string, unknown>> = [];
-    vi.spyOn(PiAgent.prototype, "run").mockImplementation(async (opts) => {
+    vi.spyOn(OmpAgent.prototype, "run").mockImplementation(async (opts) => {
       calls.push(opts as unknown as Record<string, unknown>);
       return calls.length === 1
         ? makeInvestigation("project:TypeScript/Src/Login.ts")
@@ -3158,7 +3267,7 @@ describe("worker 两阶段修复协议", () => {
     }]);
     const bug = makeBug();
     vi.spyOn(P4Client.prototype, "opened").mockResolvedValue([]);
-    const run = vi.spyOn(PiAgent.prototype, "run").mockResolvedValue(makeInvestigation("engine:Engine/Foo.cpp"));
+    const run = vi.spyOn(OmpAgent.prototype, "run").mockResolvedValue(makeInvestigation("engine:Engine/Foo.cpp"));
     vi.spyOn(GitWorkspace.prototype, "prepareBranch").mockRejectedValue(new GitWorkspaceError("Git 工作区存在未提交改动"));
     await w.processBug(bug);
     expect(run).toHaveBeenCalledOnce();
@@ -3201,7 +3310,7 @@ describe("worker 两阶段修复协议", () => {
       baseBranch: "main", baseCommit: "base", branch: "main_developer20260707171730",
     });
     const rollback = vi.spyOn(GitWorkspace.prototype, "rollback").mockResolvedValue();
-    vi.spyOn(PiAgent.prototype, "run")
+    vi.spyOn(OmpAgent.prototype, "run")
       .mockResolvedValueOnce(makeInvestigation("engine:Engine/Source/Foo.cpp"))
       .mockResolvedValueOnce(makeResult({ ok: false, log: "agent failed" }));
 
@@ -3228,7 +3337,7 @@ describe("worker 两阶段修复协议", () => {
     stubMyBugs(w, [bug]);
     stubTapd(w, { addComment: async () => {}, updateBug: async () => {} } as unknown as FakeTapd);
     const calls: Array<Record<string, unknown>> = [];
-    vi.spyOn(PiAgent.prototype, "run").mockImplementation(async (opts) => {
+    vi.spyOn(OmpAgent.prototype, "run").mockImplementation(async (opts) => {
       calls.push(opts as unknown as Record<string, unknown>);
       return calls.length === 1
         ? makeInvestigation("Content/UI/Test.prefab")
@@ -3257,7 +3366,7 @@ describe("worker 两阶段修复协议", () => {
     const bug = makeBug();
     stubMyBugs(w, [bug]);
     stubTapd(w, { addComment: async () => {}, updateBug: async () => {} } as unknown as FakeTapd);
-    const run = vi.spyOn(PiAgent.prototype, "run");
+    const run = vi.spyOn(OmpAgent.prototype, "run");
     vi.spyOn(P4Client.prototype, "opened").mockResolvedValue([
       { depot: "//depot/OtherBug.ts", action: "edit", changelist: "default", type: "text" },
     ]);
@@ -3277,7 +3386,7 @@ describe("worker 两阶段修复协议", () => {
     const bug = makeBug();
     stubMyBugs(w, [bug]);
     stubTapd(w, { addComment: async () => {}, updateBug: async () => {} } as unknown as FakeTapd);
-    const run = vi.spyOn(PiAgent.prototype, "run");
+    const run = vi.spyOn(OmpAgent.prototype, "run");
     vi.spyOn(P4Client.prototype, "opened").mockResolvedValue([]);
     vi.spyOn(P4Client.prototype, "reconcilePreview").mockResolvedValue(
       "//depot/OtherBug.ts - edit C:\\tmp\\OtherBug.ts",
@@ -3296,7 +3405,7 @@ describe("worker 两阶段修复协议", () => {
     stubMyBugs(w, [bug]);
     stubTapd(w, { addComment: async () => {}, updateBug: async () => {} } as unknown as FakeTapd);
     const calls: Array<Record<string, unknown>> = [];
-    vi.spyOn(PiAgent.prototype, "run").mockImplementation(async (opts) => {
+    vi.spyOn(OmpAgent.prototype, "run").mockImplementation(async (opts) => {
       calls.push(opts as unknown as Record<string, unknown>);
       if (calls.length === 1) {
         return makeResult({
@@ -3320,7 +3429,7 @@ describe("worker 两阶段修复协议", () => {
     await w.processBug(bug);
 
     expect(calls).toHaveLength(2);
-    expect(calls[0].tools).toEqual(["read", "grep", "find", "ls"]);
+    expect(calls[0].tools).toEqual(["read", "grep", "find", "lsp"]);
     expect(calls[0].sandboxMode).toBe("read-only");
     expect(sync).toHaveBeenCalledOnce();
     expect(sync).toHaveBeenCalledWith(["./Login.ts"]);
@@ -3335,7 +3444,7 @@ describe("worker 两阶段修复协议", () => {
     stubMyBugs(w, [bug]);
     stubTapd(w, { addComment: async () => {}, updateBug: async () => {} } as unknown as FakeTapd);
     const calls: Array<Record<string, unknown>> = [];
-    vi.spyOn(PiAgent.prototype, "run").mockImplementation(async (opts) => {
+    vi.spyOn(OmpAgent.prototype, "run").mockImplementation(async (opts) => {
       calls.push(opts as unknown as Record<string, unknown>);
       if (calls.length === 1) return makeResult({ raw_output: "我会先阅读相关代码并定位根因。" });
       if (calls.length === 2) return makeInvestigation("Login.ts");
@@ -3364,10 +3473,10 @@ describe("worker 两阶段修复协议", () => {
     const bug = makeBug();
     stubTapd(w, { addComment: async () => {} } as unknown as FakeTapd);
     vi.spyOn(P4Client.prototype, "opened").mockResolvedValue([]);
-    const run = vi.spyOn(PiAgent.prototype, "run")
+    const run = vi.spyOn(OmpAgent.prototype, "run")
       .mockResolvedValueOnce(makeResult({ raw_output: 'FINAL_RESULT: {"repair_contract":{"acceptance_cases":[{"given":"已进入目标功能","when":"触发工单操作","then":"返回预期结果且不再出现目标异常","source_refs":["evidence:0"]}],"preserved_behaviors":["正常输入继续完成原业务操作"],"domain_facts":[{"concept":"操作状态","meaning":"本次操作的业务结果","source_refs":["evidence:0"]}],"reuse_options":[{"symbol":"目标操作入口","action":"reuse","reason":"沿用原入口及错误处理路径"}],"open_questions":[]},"root_cause":"尚需核对","evidence":["[观察] Map.ts:12"],"planned_files":[],"blocked_reasons":["未读取标记创建调用者"]}' }))
-      .mockRejectedValueOnce(new AgentTimeoutError("Agent 调用超时(600s): pi", "MapMarkManager.ts:712 已读取"))
-      .mockRejectedValueOnce(new AgentTimeoutError("Agent 调用超时(600s): pi", "收尾也没有产出结论"));
+      .mockRejectedValueOnce(new AgentTimeoutError("Agent 调用超时(600s): omp", "MapMarkManager.ts:712 已读取"))
+      .mockRejectedValueOnce(new AgentTimeoutError("Agent 调用超时(600s): omp", "收尾也没有产出结论"));
     await w.processBug(bug);
     expect(run.mock.calls[1][0].maxCommandExecutions).toBe(SUPPLEMENTARY_COMMAND_BUDGET);
     expect(run.mock.calls[1][0].timeoutS).toBe(600);
@@ -3405,7 +3514,7 @@ describe("worker 两阶段修复协议", () => {
     const bug = makeBug();
     stubMyBugs(w, [bug]);
     stubTapd(w, { addComment: async () => {}, updateBug: async () => {} } as unknown as FakeTapd);
-    const run = vi.spyOn(PiAgent.prototype, "run")
+    const run = vi.spyOn(OmpAgent.prototype, "run")
       .mockResolvedValueOnce(makeResult({ raw_output: "我会先调查。" }))
       .mockResolvedValueOnce(makeResult({ raw_output: "仍在检查代码。" }));
     vi.spyOn(P4Client.prototype, "opened").mockResolvedValue([]);
@@ -3425,7 +3534,7 @@ describe("worker 两阶段修复协议", () => {
     const bug = makeBug();
     stubMyBugs(w, [bug]);
     stubTapd(w, { addComment: async () => {}, updateBug: async () => {} } as unknown as FakeTapd);
-    const run = vi.spyOn(PiAgent.prototype, "run").mockResolvedValue(
+    const run = vi.spyOn(OmpAgent.prototype, "run").mockResolvedValue(
       makeInvestigation("project:Content/UI/Test.uasset"),
     );
     vi.spyOn(P4Client.prototype, "opened").mockResolvedValue([]);
@@ -3448,7 +3557,7 @@ describe("worker 两阶段修复协议", () => {
     const bug = makeBug();
     stubMyBugs(w, [bug]);
     stubTapd(w, { addComment: async () => {}, updateBug: async () => {} } as unknown as FakeTapd);
-    const run = vi.spyOn(PiAgent.prototype, "run");
+    const run = vi.spyOn(OmpAgent.prototype, "run");
     vi.spyOn(P4Client.prototype, "opened").mockRejectedValue(
       new P4ConnectionError("p4 opened -c default 失败: Connect to server failed; WSAECONNREFUSED"),
     );
@@ -3461,19 +3570,19 @@ describe("worker 两阶段修复协议", () => {
     expect(String(w.store.getJob(bug.id)?.failure_reason)).toContain("P4 服务当前不可用");
   });
 
-  it("Pi 完成调查与修复并记录实际模型", async () => {
+  it("OMP 完成调查与修复并记录实际模型", async () => {
     const w = makeWorker([{ name: "r", path: FAKE_REPO_ROOT, verify_cmds: [] }]);
-    w.config.pi.provider = { id: "test", model_id: "fix-model" };
+    w.config.omp.provider = { id: "test", model_id: "fix-model" };
     w.config.agent_timeout_s = 1800;
     const bug = makeBug();
     stubMyBugs(w, [bug]);
     stubTapd(w, { addComment: async () => {}, updateBug: async () => {} } as unknown as FakeTapd);
     const calls: Array<Record<string, unknown>> = [];
-    vi.spyOn(PiAgent.prototype, "run").mockImplementation(async (opts) => {
+    vi.spyOn(OmpAgent.prototype, "run").mockImplementation(async (opts) => {
       calls.push(opts as unknown as Record<string, unknown>);
       return calls.length === 1
         ? makeInvestigation("Login.ts")
-        : makeResult({ changed_files: ["Login.ts"], summary: "Pi 修复" });
+        : makeResult({ changed_files: ["Login.ts"], summary: "OMP 修复" });
     });
     vi.spyOn(P4Client.prototype, "sync").mockResolvedValue("");
     vi.spyOn(P4Client.prototype, "opened")
@@ -3495,7 +3604,7 @@ describe("worker 两阶段修复协议", () => {
     expect(calls[1].repeatedCommandLimit).toBe(3);
     expect(calls[1].maxReadOnlyExecutionsBeforeWrite).toBe(Number.POSITIVE_INFINITY);
     expect(calls[1].maxSecondsBeforeWrite).toBe(900);
-    expect(w.store.getJob(bug.id)?.agent).toBe("pi");
+    expect(w.store.getJob(bug.id)?.agent).toBe("omp");
     expect(w.store.getJob(bug.id)?.model).toBe("test/fix-model");
     expect(w.store.getJob(bug.id)?.agent_state).toBe("candidate");
   });
@@ -3506,7 +3615,7 @@ describe("worker 两阶段修复协议", () => {
     const bug = makeBug();
     stubTapd(w, { addComment: async () => {}, updateBug: async () => {} } as unknown as FakeTapd);
     const calls: Array<Record<string, unknown>> = [];
-    vi.spyOn(PiAgent.prototype, "run").mockImplementation(async (opts) => {
+    vi.spyOn(OmpAgent.prototype, "run").mockImplementation(async (opts) => {
       calls.push(opts as unknown as Record<string, unknown>);
       if (calls.length === 1) return makeInvestigation("Login.ts");
       if (calls.length === 2) {
@@ -3556,10 +3665,10 @@ describe("worker 两阶段修复协议", () => {
     vi.spyOn(P4Client.prototype, "revertUnchanged").mockResolvedValue("");
     vi.spyOn(P4Client.prototype, "reconcilePreview").mockResolvedValue("");
     const calls: Array<{ sandboxMode?: string; prompt: string }> = [];
-    const run = vi.spyOn(PiAgent.prototype, "run").mockImplementation(async (opts) => {
+    const run = vi.spyOn(OmpAgent.prototype, "run").mockImplementation(async (opts) => {
       calls.push(opts);
       if (calls.length === 1) return makeInvestigation("Login.ts");
-      if (calls.length === 2) throw new AgentTimeoutError("Agent 调用超时(900s): pi", "读取 Login.ts:42，调用者 Click.ts:20");
+      if (calls.length === 2) throw new AgentTimeoutError("Agent 调用超时(900s): omp", "读取 Login.ts:42，调用者 Click.ts:20");
       throw new AgentInvestigationLimitError("实施阶段 90s 停滞", "收尾确认空值分支");
     });
     await w.processBug(bug);
@@ -3587,7 +3696,7 @@ describe("worker 两阶段修复协议", () => {
       root_cause: "", evidence: ["[观察] Map.ts:40 enterPlacement()"], planned_files: [],
       blocked_reasons: ["未证实边缘点击 OnClick 是否调用 enterPlacement"],
     }) });
-    const run = vi.spyOn(PiAgent.prototype, "run").mockResolvedValue(incomplete);
+    const run = vi.spyOn(OmpAgent.prototype, "run").mockResolvedValue(incomplete);
     await w.processBug(bug);
     const evidence = JSON.parse(String(w.store.getJob(bug.id)?.retry_evidence))[0];
     expect(evidence.investigation_progress.findings).toContain("[观察] Map.ts:40 enterPlacement()");
@@ -3599,7 +3708,7 @@ describe("worker 两阶段修复协议", () => {
     run.mockClear().mockRejectedValue(new Error("测试结束"));
     await w.processBug(changed ? { ...bug, description: bug.description + " 新入口" } : bug);
     expect(run.mock.calls[0][0].sandboxMode).toBe("read-only");
-    expect(run.mock.calls[0][0].tools).toEqual(["read", "grep", "find", "ls"]);
+    expect(run.mock.calls[0][0].tools).toEqual(["read", "grep", "find", "lsp"]);
     expect(run.mock.calls[0][0].prompt.includes("# 继续未完成调查")).toBe(!changed);
     if (!changed) expect(run.mock.calls[0][0].prompt).toContain("未证实边缘点击");
   });
@@ -3610,9 +3719,9 @@ describe("worker 两阶段修复协议", () => {
     const bug = makeBug();
     stubTapd(w, { addComment: async () => {} } as unknown as FakeTapd);
     vi.spyOn(P4Client.prototype, "opened").mockResolvedValue([]);
-    const run = vi.spyOn(PiAgent.prototype, "run")
-      .mockRejectedValueOnce(new AgentTimeoutError("Agent 调用超时(600s): pi", "Map.ts:12 原始证据"))
-      .mockRejectedValueOnce(new AgentTimeoutError("Agent 调用超时(180s): pi", "FINAL_RESULT 未完成"));
+    const run = vi.spyOn(OmpAgent.prototype, "run")
+      .mockRejectedValueOnce(new AgentTimeoutError("Agent 调用超时(600s): omp", "Map.ts:12 原始证据"))
+      .mockRejectedValueOnce(new AgentTimeoutError("Agent 调用超时(180s): omp", "FINAL_RESULT 未完成"));
     await w.processBug(bug);
     const evidence = JSON.parse(String(w.store.getJob(bug.id)?.retry_evidence));
     expect(evidence[0].failure_reason).toContain("600s");
@@ -3630,11 +3739,11 @@ describe("worker 两阶段修复协议", () => {
     const bug = makeBug();
     stubTapd(w, { addComment: async () => {}, updateBug: async () => {} } as unknown as FakeTapd);
     const calls: Array<Record<string, unknown>> = [];
-    vi.spyOn(PiAgent.prototype, "run").mockImplementation(async (opts) => {
+    vi.spyOn(OmpAgent.prototype, "run").mockImplementation(async (opts) => {
       calls.push(opts as unknown as Record<string, unknown>);
       if (calls.length === 1) return makeInvestigation("Login.ts");
       throw new AgentTimeoutError(
-        "Agent 调用超时(1800s): pi",
+        "Agent 调用超时(1800s): omp",
         'FINAL_RESULT: {"summary":"已修改但未完成收尾","changed_files":["Login.ts"],"manual_assets":[],"blocked_reasons":[]}',
         true,
       );
@@ -3672,7 +3781,7 @@ describe("worker 两阶段修复协议", () => {
     const calls: Array<Record<string, unknown>> = [];
     let opened = false;
     let changed = false;
-    vi.spyOn(PiAgent.prototype, "run").mockImplementation(async (opts) => {
+    vi.spyOn(OmpAgent.prototype, "run").mockImplementation(async (opts) => {
       calls.push(opts as unknown as Record<string, unknown>);
       if (calls.length === 1) return makeInvestigation("Login.ts");
       if (calls.length === 2) {
@@ -3713,7 +3822,7 @@ describe("worker 两阶段修复协议", () => {
     w.config.max_attempts = 2;
     const bug = makeBug();
     stubTapd(w, { addComment: async () => {} } as unknown as FakeTapd);
-    const run = vi.spyOn(PiAgent.prototype, "run")
+    const run = vi.spyOn(OmpAgent.prototype, "run")
       .mockResolvedValueOnce(makeInvestigation("Login.ts"))
       .mockRejectedValueOnce(new AgentTimeoutError("超时", "没有 FINAL_RESULT，但文件已修改", true))
       .mockResolvedValueOnce(makeResult({ raw_output: JSON.stringify({
@@ -3749,7 +3858,7 @@ describe("worker 两阶段修复协议", () => {
     });
     stubTapd(w, { addComment: async () => {}, updateBug: async () => {} } as unknown as FakeTapd);
     const calls: Array<Record<string, unknown>> = [];
-    vi.spyOn(PiAgent.prototype, "run").mockImplementation(async (opts) => {
+    vi.spyOn(OmpAgent.prototype, "run").mockImplementation(async (opts) => {
       calls.push(opts as unknown as Record<string, unknown>);
       return calls.length === 1
         ? makeInvestigation("project:Login.ts")
@@ -3774,8 +3883,8 @@ describe("worker 两阶段修复协议", () => {
     w.config.max_attempts = 2;
     const bug = makeBug();
     stubTapd(w, { addComment: async () => {}, updateBug: async () => {} } as unknown as FakeTapd);
-    vi.spyOn(PiAgent.prototype, "run").mockRejectedValue(
-      new AgentTimeoutError("Agent 调用超时(600s): pi"),
+    vi.spyOn(OmpAgent.prototype, "run").mockRejectedValue(
+      new AgentTimeoutError("Agent 调用超时(600s): omp"),
     );
     vi.spyOn(P4Client.prototype, "opened").mockResolvedValue([]);
 
@@ -3791,7 +3900,7 @@ describe("worker 两阶段修复协议", () => {
     const bug = makeBug();
     stubTapd(w, { addComment: async () => {}, updateBug: async () => {} } as unknown as FakeTapd);
     const calls: Array<Record<string, unknown>> = [];
-    vi.spyOn(PiAgent.prototype, "run").mockImplementation(async (opts) => {
+    vi.spyOn(OmpAgent.prototype, "run").mockImplementation(async (opts) => {
       calls.push(opts as unknown as Record<string, unknown>);
       if (calls.length === 1) {
         throw new AgentInvestigationLimitError(
@@ -3827,12 +3936,12 @@ describe("worker 两阶段修复协议", () => {
     stubMyBugs(w, [bug]);
     stubTapd(w, { addComment: async () => {}, updateBug: async () => {} } as unknown as FakeTapd);
     const calls: Array<Record<string, unknown>> = [];
-    vi.spyOn(PiAgent.prototype, "run").mockImplementation(async (opts) => {
+    vi.spyOn(OmpAgent.prototype, "run").mockImplementation(async (opts) => {
       calls.push(opts as unknown as Record<string, unknown>);
       if (calls.length === 1) {
         // 轨迹里混进了工具回显/工单文本形式的一段“完整合格” FINAL_RESULT，不得被直接采纳。
         throw new AgentTimeoutError(
-          "Agent 调用超时(1800s): pi",
+          "Agent 调用超时(1800s): omp",
           `工具 bash: cat report.md\n${makeInvestigation("project:Leaked.ts").raw_output}`,
         );
       }
@@ -3866,16 +3975,16 @@ describe("worker 两阶段修复协议", () => {
     stubMyBugs(w, [bug]);
     stubTapd(w, { addComment: async () => {}, updateBug: async () => {} } as unknown as FakeTapd);
     const calls: Array<Record<string, unknown>> = [];
-    vi.spyOn(PiAgent.prototype, "run").mockImplementation(async (opts) => {
+    vi.spyOn(OmpAgent.prototype, "run").mockImplementation(async (opts) => {
       calls.push(opts as unknown as Record<string, unknown>);
       if (calls.length === 1) {
-        throw new AgentTimeoutError("Agent 调用超时(1800s): pi", '工具 read: {"path":"MapMarkManager.ts"}');
+        throw new AgentTimeoutError("Agent 调用超时(1800s): omp", '工具 read: {"path":"MapMarkManager.ts"}');
       }
       if (calls.length === 2) {
         return makeResult({ raw_output: 'FINAL_RESULT: {"repair_contract":null,"root_cause":"未确认","evidence":["[观察] MapMarkManager.ts:712"],"planned_files":[],"blocked_reasons":["未读取标记创建调用者"]}' });
       }
       if (calls.length === 3) {
-        throw new AgentTimeoutError("Agent 调用超时(600s): pi", "工具 read: MapMarkChooseView.ts:88");
+        throw new AgentTimeoutError("Agent 调用超时(600s): omp", "工具 read: MapMarkChooseView.ts:88");
       }
       if (calls.length === 4) return makeInvestigation("project:MapMarkChooseView.ts");
       return makeResult({ changed_files: ["project:MapMarkChooseView.ts"], summary: "修复 Hover 状态" });
@@ -3899,7 +4008,7 @@ describe("worker 两阶段修复协议", () => {
     expect(calls[1].mcpServers).toEqual([]);
     expect(calls[1].media).toEqual([]);
     expect(calls[2].timeoutS).toBe(600);
-    expect(calls[2].tools).toEqual(["read", "grep", "find", "ls"]);
+    expect(calls[2].tools).toEqual(["read", "grep", "find", "lsp"]);
     expect(calls[2].maxCommandExecutions).toBe(SUPPLEMENTARY_COMMAND_BUDGET);
     expect(calls[3].timeoutS).toBe(600);
     expect(calls[3].tools).toEqual([]);
@@ -3920,10 +4029,10 @@ describe("worker 两阶段修复协议", () => {
     stubMyBugs(w, [bug]);
     stubTapd(w, { addComment: async () => {}, updateBug: async () => {} } as unknown as FakeTapd);
     const calls: Array<Record<string, unknown>> = [];
-    vi.spyOn(PiAgent.prototype, "run").mockImplementation(async (opts) => {
+    vi.spyOn(OmpAgent.prototype, "run").mockImplementation(async (opts) => {
       calls.push(opts as unknown as Record<string, unknown>);
       if (calls.length === 1) {
-        throw new AgentTimeoutError("Agent 调用超时(1800s): pi", "工具 read: Foo.ts");
+        throw new AgentTimeoutError("Agent 调用超时(1800s): omp", "工具 read: Foo.ts");
       }
       if (calls.length === 2) return makeInvestigation("project:Missing/Nope.ts"); // 文件不存在且未标注 [新文件]
       if (calls.length === 3) return makeInvestigation("project:Real.ts");
@@ -3963,9 +4072,9 @@ describe("worker 两阶段修复协议", () => {
     stubMyBugs(w, [bug]);
     stubTapd(w, { addComment: async () => {} } as unknown as FakeTapd);
     vi.spyOn(P4Client.prototype, "opened").mockResolvedValue([]);
-    const run = vi.spyOn(PiAgent.prototype, "run")
+    const run = vi.spyOn(OmpAgent.prototype, "run")
       .mockResolvedValueOnce(makeResult({ raw_output: 'FINAL_RESULT: {"repair_contract":null,"root_cause":"未确认","evidence":["[观察] A.ts:1"],"planned_files":[],"blocked_reasons":["未读取调用者"]}' }))
-      .mockRejectedValueOnce(new AgentCancelledError("Agent 调用被人工取消: pi"));
+      .mockRejectedValueOnce(new AgentCancelledError("Agent 调用被人工取消: omp"));
 
     await w.processBug(bug);
 
@@ -3981,7 +4090,7 @@ describe("worker 两阶段修复协议", () => {
     stubMyBugs(w, [bug]);
     stubTapd(w, { addComment: async () => {} } as unknown as FakeTapd);
     vi.spyOn(P4Client.prototype, "opened").mockResolvedValue([]);
-    const run = vi.spyOn(PiAgent.prototype, "run")
+    const run = vi.spyOn(OmpAgent.prototype, "run")
       .mockResolvedValueOnce(makeResult({ raw_output: 'FINAL_RESULT: {"repair_contract":null,"root_cause":"未确认","evidence":["[观察] A.ts:1"],"planned_files":[],"blocked_reasons":["未读取调用者"]}' }))
       .mockRejectedValueOnce(new AgentInfrastructureError("required MCP 预检失败: unreal_mcp: 未启用"));
 
@@ -3999,7 +4108,7 @@ describe("worker 两阶段修复协议", () => {
     const bug = makeBug();
     stubMyBugs(w, [bug]);
     stubTapd(w, { addComment: async () => {}, updateBug: async () => {} } as unknown as FakeTapd);
-    const run = vi.spyOn(PiAgent.prototype, "run").mockResolvedValue(makeResult({
+    const run = vi.spyOn(OmpAgent.prototype, "run").mockResolvedValue(makeResult({
       raw_output: 'FINAL_RESULT: {"repair_contract":{"acceptance_cases":[{"given":"已进入目标功能","when":"触发工单操作","then":"返回预期结果且不再出现目标异常","source_refs":["evidence:0"]}],"preserved_behaviors":["正常输入继续完成原业务操作"],"domain_facts":[{"concept":"操作状态","meaning":"本次操作的业务结果","source_refs":["evidence:0"]}],"reuse_options":[{"symbol":"目标操作入口","action":"reuse","reason":"沿用原入口及错误处理路径"}],"open_questions":[]},"root_cause":"","evidence":[],"reproduction":{"command":"","before":""},"diagnostic_pages":[],"planned_files":[],"confidence":0,"blocked_reasons":["无法根据标题、描述及现有代码定位问题"]}',
     }));
     vi.spyOn(P4Client.prototype, "opened").mockResolvedValue([]);
@@ -4007,7 +4116,7 @@ describe("worker 两阶段修复协议", () => {
     await w.processBug(bug);
 
     expect(run).toHaveBeenCalledTimes(2); // 主调查 + 一轮定向补查，而不是直接转人工
-    expect(run.mock.calls[1][0].tools).toEqual(["read", "grep", "find", "ls"]);
+    expect(run.mock.calls[1][0].tools).toEqual(["read", "grep", "find", "lsp"]);
     const job = w.store.getJob(bug.id);
     expect(job?.agent_state).toBe("pending"); // 普通失败 → 自动重试
     expect(Number(job?.attempts ?? 0)).toBe(1);
@@ -4020,7 +4129,7 @@ describe("worker 两阶段修复协议", () => {
     const bug = makeBug();
     stubMyBugs(w, [bug]);
     stubTapd(w, { addComment: async () => {}, updateBug: async () => {} } as unknown as FakeTapd);
-    const run = vi.spyOn(PiAgent.prototype, "run").mockResolvedValue(makeResult({
+    const run = vi.spyOn(OmpAgent.prototype, "run").mockResolvedValue(makeResult({
       raw_output: 'FINAL_RESULT: {"repair_contract":null,"root_cause":"","evidence":[],"reproduction":{"command":"","before":""},"planned_files":[],"blocked_reasons":["目标不在允许访问的工作目录中"]}',
     }));
     vi.spyOn(P4Client.prototype, "opened").mockResolvedValue([]);
@@ -4039,7 +4148,7 @@ describe("worker 两阶段修复协议", () => {
     const bug = makeBug();
     stubMyBugs(w, [bug]);
     stubTapd(w, { addComment: async () => {}, updateBug: async () => {} } as unknown as FakeTapd);
-    const run = vi.spyOn(PiAgent.prototype, "run").mockResolvedValue(makeResult({
+    const run = vi.spyOn(OmpAgent.prototype, "run").mockResolvedValue(makeResult({
       raw_output: 'FINAL_RESULT: {"repair_contract":null,"root_cause":"","evidence":[],"reproduction":{"command":"","before":""},"planned_files":[],"blocked_reasons":["目标修改路径不在允许访问的工作目录内","该符号定义在 project 工作区之外的同名模块中，未能核对"]}',
     }));
     vi.spyOn(P4Client.prototype, "opened").mockResolvedValue([]);
@@ -4066,7 +4175,7 @@ describe("worker 两阶段修复协议", () => {
     stubMyBugs(w, [bug]);
     stubTapd(w, { addComment: async () => {}, updateBug: async () => {} } as unknown as FakeTapd);
     const calls: Array<Record<string, unknown>> = [];
-    vi.spyOn(PiAgent.prototype, "run").mockImplementation(async (opts) => {
+    vi.spyOn(OmpAgent.prototype, "run").mockImplementation(async (opts) => {
       calls.push(opts as unknown as Record<string, unknown>);
       if (calls.length === 1) {
         return makeResult({
@@ -4097,7 +4206,7 @@ describe("worker 两阶段修复协议", () => {
     await w.processBug(bug);
 
     expect(calls).toHaveLength(3); // 调查 → 定向补查 → 实施（未被 needs_info 中断）
-    expect(calls[1].tools).toEqual(["read", "grep", "find", "ls"]);
+    expect(calls[1].tools).toEqual(["read", "grep", "find", "lsp"]);
     expect(String(calls[1].prompt)).toContain("调查证据尚未收敛");
     const job = w.store.getJob(bug.id);
     expect(job?.agent_state, `failure_reason=${String(job?.failure_reason ?? "")}`).toBe("candidate");
@@ -4110,7 +4219,7 @@ describe("worker 两阶段修复协议", () => {
     stubMyBugs(w, [bug]);
     stubTapd(w, { addComment: async () => {}, updateBug: async () => {} } as unknown as FakeTapd);
     vi.spyOn(P4Client.prototype, "opened").mockResolvedValue([]);
-    const run = vi.spyOn(PiAgent.prototype, "run").mockImplementation(async () => makeResult({
+    const run = vi.spyOn(OmpAgent.prototype, "run").mockImplementation(async () => makeResult({
       raw_output: `FINAL_RESULT: ${JSON.stringify({
         repair_contract: { ...contractFixture, open_questions: ["标记地图ID与玩家地图ID分别来自哪个字段？"] },
         root_cause: "传送校验用资源路径比较",
@@ -4145,7 +4254,7 @@ describe("worker 两阶段修复协议", () => {
     stubMyBugs(w, [bug]);
     stubTapd(w, { addComment: async () => {}, updateBug: async () => {} } as unknown as FakeTapd);
     const calls: Array<Record<string, unknown>> = [];
-    vi.spyOn(PiAgent.prototype, "run").mockImplementation(async (opts) => {
+    vi.spyOn(OmpAgent.prototype, "run").mockImplementation(async (opts) => {
       calls.push(opts as unknown as Record<string, unknown>);
       return makeResult({
         raw_output: `FINAL_RESULT: ${JSON.stringify({
@@ -4178,7 +4287,7 @@ describe("worker 两阶段修复协议", () => {
     stubMyBugs(w, [bug]);
     stubTapd(w, { addComment: async () => {}, updateBug: async () => {} } as unknown as FakeTapd);
     const calls: Array<Record<string, unknown>> = [];
-    vi.spyOn(PiAgent.prototype, "run").mockImplementation(async (opts) => {
+    vi.spyOn(OmpAgent.prototype, "run").mockImplementation(async (opts) => {
       calls.push(opts as unknown as Record<string, unknown>);
       return makeResult({
         raw_output: `FINAL_RESULT: ${JSON.stringify({
@@ -4213,7 +4322,7 @@ describe("worker 两阶段修复协议", () => {
     const bug = makeBug();
     stubMyBugs(w, [bug]);
     stubTapd(w, { addComment: async () => {}, updateBug: async () => {} } as unknown as FakeTapd);
-    vi.spyOn(PiAgent.prototype, "run")
+    vi.spyOn(OmpAgent.prototype, "run")
       .mockResolvedValueOnce(makeInvestigation("project:Map.ts"))
       .mockResolvedValueOnce(makeResult({
         changed_files: ["project:Map.ts"],
@@ -4248,7 +4357,7 @@ describe("worker 两阶段修复协议", () => {
     stubMyBugs(w, [bug]);
     stubTapd(w, { addComment: async () => {}, updateBug: async () => {} } as unknown as FakeTapd);
     const calls: Array<Record<string, unknown>> = [];
-    vi.spyOn(PiAgent.prototype, "run").mockImplementation(async (opts) => {
+    vi.spyOn(OmpAgent.prototype, "run").mockImplementation(async (opts) => {
       calls.push(opts as unknown as Record<string, unknown>);
       if (calls.length === 1) {
         return makeResult({
@@ -4281,7 +4390,7 @@ describe("worker 两阶段修复协议", () => {
     const bug = makeBug();
     stubMyBugs(w, [bug]);
     stubTapd(w, { addComment: async () => {}, updateBug: async () => {} } as unknown as FakeTapd);
-    vi.spyOn(PiAgent.prototype, "run")
+    vi.spyOn(OmpAgent.prototype, "run")
       .mockResolvedValueOnce(makeResult({
         raw_output: 'FINAL_RESULT: {"repair_contract":{"acceptance_cases":[{"given":"已进入目标功能","when":"触发工单操作","then":"返回预期结果且不再出现目标异常","source_refs":["evidence:0"]}],"preserved_behaviors":["正常输入继续完成原业务操作"],"domain_facts":[{"concept":"操作状态","meaning":"本次操作的业务结果","source_refs":["evidence:0"]}],"reuse_options":[{"symbol":"目标操作入口","action":"reuse","reason":"沿用原入口及错误处理路径"}],"open_questions":[]},"root_cause":"空引用","evidence":["[观察] Login.ts:42","[推断] 根因由该观察事实支持"],"reproduction":{"command":"npm test -- login","before":"FAIL"},"planned_files":["Login.ts"],"confidence":0.9,"blocked_reasons":[]}',
       }))
@@ -4312,7 +4421,7 @@ describe("worker 两阶段修复协议", () => {
     const bug = makeBug();
     stubMyBugs(w, [bug]);
     stubTapd(w, { addComment: async () => {}, updateBug: async () => {} } as unknown as FakeTapd);
-    vi.spyOn(PiAgent.prototype, "run")
+    vi.spyOn(OmpAgent.prototype, "run")
       .mockResolvedValueOnce(makeInvestigation("Login.ts"))
       .mockResolvedValueOnce(makeResult({
         changed_files: ["Login.ts"],
@@ -4345,7 +4454,7 @@ describe("worker 两阶段修复协议", () => {
     stubMyBugs(w, [bug]);
     stubTapd(w, { addComment: async () => {}, updateBug: async () => {} } as unknown as FakeTapd);
     const calls: Array<Record<string, unknown>> = [];
-    vi.spyOn(PiAgent.prototype, "run").mockImplementation(async (opts) => {
+    vi.spyOn(OmpAgent.prototype, "run").mockImplementation(async (opts) => {
       calls.push(opts as unknown as Record<string, unknown>);
       if (calls.length === 1) {
         return makeResult({
@@ -4388,10 +4497,10 @@ describe("worker 两阶段修复协议", () => {
     expect(String(calls[1].prompt)).toContain("禁止执行任何 p4 命令");
     expect(String(calls[1].prompt)).toContain("编排器会在 Agent 完成后统一执行 p4 add");
     expect(String(calls[1].prompt)).not.toContain("只使用 default changelist");
-    expect(calls[2].tools).toEqual(["read", "grep", "find", "ls"]);
+    expect(calls[2].tools).toEqual(["read", "grep", "find", "lsp"]);
     expect(calls[2].maxCommandExecutions).toBe(Number.POSITIVE_INFINITY);
     expect(String(calls[3].prompt)).toContain("失败分支必须显示错误并返回");
-    expect(calls[4].tools).toEqual(["read", "grep", "find", "ls"]);
+    expect(calls[4].tools).toEqual(["read", "grep", "find", "lsp"]);
     const job = w.store.getJob(bug.id);
     expect(job?.agent_state).toBe("candidate_partial");
     expect(String(job?.manual_assets)).toContain("Assets/Settings.prefab");
@@ -4411,7 +4520,7 @@ describe("worker 两阶段修复协议", () => {
     stubTapd(w, { addComment: async () => {}, updateBug: async () => {} } as unknown as FakeTapd);
     const calls: Array<Record<string, unknown>> = [];
     let corrected = false;
-    vi.spyOn(PiAgent.prototype, "run").mockImplementation(async (opts) => {
+    vi.spyOn(OmpAgent.prototype, "run").mockImplementation(async (opts) => {
       calls.push(opts as unknown as Record<string, unknown>);
       if (calls.length === 1) return makeInvestigation("RecruitBoardController.ts");
       if (calls.length === 2) {
@@ -4483,7 +4592,7 @@ describe("worker 两阶段修复协议", () => {
     stubMyBugs(w, [bug]);
     stubTapd(w, { addComment: async () => {}, updateBug: async () => {} } as unknown as FakeTapd);
     const calls: Array<Record<string, unknown>> = [];
-    vi.spyOn(PiAgent.prototype, "run").mockImplementation(async (opts) => {
+    vi.spyOn(OmpAgent.prototype, "run").mockImplementation(async (opts) => {
       calls.push(opts as unknown as Record<string, unknown>);
       if (calls.length === 1) return makeInvestigation("RecruitBoardController.ts");
       if (calls.length === 2) {
@@ -4529,7 +4638,7 @@ describe("worker 两阶段修复协议", () => {
     stubMyBugs(w, [bug]);
     stubTapd(w, { addComment: async () => {}, updateBug: async () => {} } as unknown as FakeTapd);
     const calls: Array<Record<string, unknown>> = [];
-    vi.spyOn(PiAgent.prototype, "run").mockImplementation(async (opts) => {
+    vi.spyOn(OmpAgent.prototype, "run").mockImplementation(async (opts) => {
       calls.push(opts as unknown as Record<string, unknown>);
       if (calls.length === 1) return makeInvestigation("RecruitBoardController.ts");
       if (calls.length === 2) {
@@ -4573,7 +4682,7 @@ describe("worker 两阶段修复协议", () => {
     stubTapd(w, { addComment: async () => {}, updateBug: async () => {} } as unknown as FakeTapd);
     const calls: Array<Record<string, unknown>> = [];
     let overreached = false;
-    vi.spyOn(PiAgent.prototype, "run").mockImplementation(async (opts) => {
+    vi.spyOn(OmpAgent.prototype, "run").mockImplementation(async (opts) => {
       calls.push(opts as unknown as Record<string, unknown>);
       if (calls.length === 1) return makeInvestigation("RecruitBoardController.ts");
       if (calls.length === 2) {
@@ -4627,7 +4736,7 @@ describe("worker 两阶段修复协议", () => {
     const bug = makeBug({ name: "功能异常", description: "", module: "" });
     stubMyBugs(w, [bug]);
     stubTapd(w, { addComment: async () => {}, updateBug: async () => {} } as unknown as FakeTapd);
-    const run = vi.spyOn(PiAgent.prototype, "run");
+    const run = vi.spyOn(OmpAgent.prototype, "run");
 
     await w.processBug(bug);
 
@@ -4819,7 +4928,7 @@ describe("worker 自动重试", () => {
     stubMyBugs(w, [bug]);
     stubTapd(w, { addComment: async () => {}, updateBug: async () => {} } as unknown as FakeTapd);
 
-    vi.spyOn(PiAgent.prototype, "run").mockRejectedValue(new Error("测试未通过"));
+    vi.spyOn(OmpAgent.prototype, "run").mockRejectedValue(new Error("测试未通过"));
     vi.spyOn(P4Client.prototype, "sync").mockResolvedValue("");
     const openedA = [{ depot: "//depot/a.cpp", action: "edit", changelist: "default", type: "text" }];
     vi.spyOn(P4Client.prototype, "opened")
@@ -4863,7 +4972,7 @@ describe("worker 自动重试", () => {
     const bug = makeBug();
     stubMyBugs(w, [bug]);
     stubTapd(w, { addComment: async () => {}, updateBug: async () => {} } as unknown as FakeTapd);
-    vi.spyOn(PiAgent.prototype, "run").mockRejectedValue(new Error("Agent 超时"));
+    vi.spyOn(OmpAgent.prototype, "run").mockRejectedValue(new Error("Agent 超时"));
     vi.spyOn(P4Client.prototype, "sync").mockResolvedValue("");
     vi.spyOn(P4Client.prototype, "opened").mockResolvedValue([]);
 
@@ -4883,7 +4992,7 @@ describe("worker 自动重试", () => {
       addComment: async (id: string, text: string) => { comments.push(text); },
       updateBug: async () => {},
     } as unknown as FakeTapd);
-    vi.spyOn(PiAgent.prototype, "run").mockRejectedValue(new Error("Agent 超时"));
+    vi.spyOn(OmpAgent.prototype, "run").mockRejectedValue(new Error("Agent 超时"));
     vi.spyOn(P4Client.prototype, "sync").mockResolvedValue("");
     vi.spyOn(P4Client.prototype, "opened").mockResolvedValue([]);
     vi.spyOn(P4Client.prototype, "revert").mockResolvedValue("");
@@ -4910,7 +5019,7 @@ describe("worker 自动重试", () => {
       updateBug: async (_id: string, fields: Record<string, unknown>) => { statusUpdates.push(fields); },
     } as unknown as FakeTapd);
 
-    vi.spyOn(PiAgent.prototype, "run")
+    vi.spyOn(OmpAgent.prototype, "run")
       .mockResolvedValueOnce(makeInvestigation("a.cpp"))
       .mockResolvedValueOnce(makeResult({ changed_files: ["a.cpp"], summary: "修好了" }));
     vi.spyOn(P4Client.prototype, "sync").mockResolvedValue("");
@@ -4947,7 +5056,7 @@ describe("worker 自动重试", () => {
 
     const revertCalls: string[][] = [];
     const createPendingCalls: Array<{ desc: string; files?: string[] }> = [];
-    vi.spyOn(PiAgent.prototype, "run")
+    vi.spyOn(OmpAgent.prototype, "run")
       .mockResolvedValueOnce(makeInvestigation("a.cpp"))
       .mockResolvedValueOnce(makeResult({ changed_files: ["a.cpp"], summary: "修好了" }));
     vi.spyOn(P4Client.prototype, "sync").mockResolvedValue("");
@@ -4991,7 +5100,7 @@ describe("worker 自动重试", () => {
     stubTapd(w, { addComment: async () => {}, updateBug: async () => {} } as unknown as FakeTapd);
 
     // Agent 实际改了文件（p4 已打开），但最终输出没有可解析的 FINAL_RESULT
-    vi.spyOn(PiAgent.prototype, "run")
+    vi.spyOn(OmpAgent.prototype, "run")
       .mockResolvedValueOnce(makeInvestigation("fixed.ts"))
       .mockResolvedValueOnce(
         makeResult({ ok: true, summary: "", raw_output: "一堆没有结构化结果的文本" }),
@@ -5042,7 +5151,7 @@ describe("worker 自动重试", () => {
     });
 
     const revertCalls: string[][] = [];
-    vi.spyOn(PiAgent.prototype, "run").mockRejectedValue(new Error("模拟失败"));
+    vi.spyOn(OmpAgent.prototype, "run").mockRejectedValue(new Error("模拟失败"));
     vi.spyOn(P4Client.prototype, "sync").mockResolvedValue("");
     vi.spyOn(P4Client.prototype, "opened").mockImplementation(async (cl?: string) => [
       { depot: "//depot/gone.ts", action: "edit", changelist: "737700", type: "text" },
@@ -5060,13 +5169,13 @@ describe("worker 自动重试", () => {
 });
 
 // ---------------------------------------------------------------------------
-// ensurePiModels / effectivePiModel：config.yaml pi.provider → ~/.pi/agent/models.json 注入
+// ensureOmpModels / effectiveOmpModel：config.yaml omp.provider → ~/.omp/agent/models.yml 注入
 // ---------------------------------------------------------------------------
-describe("ensurePiModels", () => {
-  it("provider 段完整时写入 models.json（apiKey 使用 Pi 0.85+ 的 $ENV_VAR 引用）", () => {
+describe("ensureOmpModels", () => {
+  it("provider 段完整时写入 models.yml（apiKey 使用 OMP 环境变量名，不含 $，且带 auth: apiKey）", () => {
     const dir = tmpdir();
-    const file = path.join(dir, "models.json");
-    const pi: Config["pi"] = {
+    const file = path.join(dir, "models.yml");
+    const omp: Config["omp"] = {
       provider: {
         id: "custom",
         base_url: "https://gateway.example.com",
@@ -5075,28 +5184,29 @@ describe("ensurePiModels", () => {
         model_id: "claude-opus-4-8",
       },
     };
-    ensurePiModels(pi, file);
+    ensureOmpModels(omp, file);
 
-    const root = JSON.parse(fs.readFileSync(file, "utf-8"));
+    const root = yaml.load(fs.readFileSync(file, "utf-8")) as Record<string, any>;
     const p = root.providers.custom;
     expect(p.baseUrl).toBe("https://gateway.example.com");
     expect(p.api).toBe("anthropic-messages");
-    expect(p.apiKey).toBe("$ANTHROPIC_AUTH_TOKEN"); // 显式环境变量引用，不是密钥值
+    expect(p.auth).toBe("apiKey");
+    expect(p.apiKey).toBe("ANTHROPIC_AUTH_TOKEN"); // OMP models.yml 环境变量名，不含 $ 前缀
     expect(p.authHeader).toBe(true);
     expect(p.models).toHaveLength(1);
-      expect(p.models[0]).toMatchObject({
-        id: "claude-opus-4-8",
-        reasoning: true,
-        input: ["text", "image"],
-        contextWindow: 200000,
+    expect(p.models[0]).toMatchObject({
+      id: "claude-opus-4-8",
+      reasoning: true,
+      input: ["text", "image"],
+      contextWindow: 200000,
       maxTokens: 32000,
     });
   });
 
-  it("model_id 带 '/' 时 models.json 条目取最后一段；自定义参数生效", () => {
+  it("model_id 带 '/' 时 models.yml 条目取最后一段；自定义参数生效", () => {
     const dir = tmpdir();
-    const file = path.join(dir, "models.json");
-    const pi: Config["pi"] = {
+    const file = path.join(dir, "models.yml");
+    const omp: Config["omp"] = {
       provider: {
         id: "proxy",
         base_url: "https://proxy.example.com",
@@ -5107,37 +5217,47 @@ describe("ensurePiModels", () => {
         max_tokens: 8000,
       },
     };
-    ensurePiModels(pi, file);
+    ensureOmpModels(omp, file);
 
-    const p = JSON.parse(fs.readFileSync(file, "utf-8")).providers.proxy;
-    expect(p.apiKey).toBe("sk-literal"); // 直接写 key 也支持（用户自行决定）
+    const p = (yaml.load(fs.readFileSync(file, "utf-8")) as Record<string, any>).providers.proxy;
+    expect(p.apiKey).toBe("sk-literal");
     expect(p.models[0]).toMatchObject({
-      id: "sub-model", // 只写裸模型 id，--model 前缀由 effectivePiModel 拼
+      id: "sub-model", // 只写裸模型 id，--model 前缀由 effectiveOmpModel 拼
       reasoning: false,
       contextWindow: 100000,
       maxTokens: 8000,
     });
   });
 
-  it("未显式配置 key 时引用 PI_API_KEY", () => {
+  it("未显式配置 key 时默认引用 OMP_API_KEY（旧环境仅设 PI_API_KEY 时兼容回退）", () => {
     const dir = tmpdir();
-    const file = path.join(dir, "models.json");
-    ensurePiModels({
+    const file = path.join(dir, "models.yml");
+    vi.stubEnv("OMP_API_KEY", "");
+    vi.stubEnv("PI_API_KEY", "");
+    ensureOmpModels({
       provider: {
         id: "proxy",
         base_url: "https://proxy.example.com",
         model_id: "proxy-model",
       },
     }, file);
+    expect((yaml.load(fs.readFileSync(file, "utf-8")) as Record<string, any>).providers.proxy.apiKey).toBe("OMP_API_KEY");
 
-    const p = JSON.parse(fs.readFileSync(file, "utf-8")).providers.proxy;
-    expect(p.apiKey).toBe("$PI_API_KEY");
+    vi.stubEnv("PI_API_KEY", "legacy-env-key");
+    ensureOmpModels({
+      provider: {
+        id: "proxy",
+        base_url: "https://proxy.example.com",
+        model_id: "proxy-model",
+      },
+    }, file);
+    expect((yaml.load(fs.readFileSync(file, "utf-8")) as Record<string, any>).providers.proxy.apiKey).toBe("PI_API_KEY");
   });
 
-  it("max_tokens 超过 Pi 网关上限时自动钳制为 131072", () => {
+  it("max_tokens 超过 OMP 网关上限时自动钳制为 131072", () => {
     const dir = tmpdir();
-    const file = path.join(dir, "models.json");
-    ensurePiModels({
+    const file = path.join(dir, "models.yml");
+    ensureOmpModels({
       provider: {
         id: "custom",
         base_url: "https://gateway.example.com",
@@ -5146,78 +5266,76 @@ describe("ensurePiModels", () => {
       },
     }, file);
 
-    const model = JSON.parse(fs.readFileSync(file, "utf-8")).providers.custom.models[0];
+    const model = (yaml.load(fs.readFileSync(file, "utf-8")) as Record<string, any>).providers.custom.models[0];
     expect(model.maxTokens).toBe(131072);
   });
 
   it("合并写入时保留已有其它 provider", () => {
     const dir = tmpdir();
-    const file = path.join(dir, "models.json");
+    const file = path.join(dir, "models.yml");
     fs.writeFileSync(
       file,
-      JSON.stringify({ providers: { other: { baseUrl: "https://x" } } }),
+      yaml.dump({ providers: { other: { baseUrl: "https://x" } } }),
     );
-    const pi: Config["pi"] = {
+    const omp: Config["omp"] = {
       provider: { id: "custom", base_url: "https://gateway", model_id: "m" },
     };
-    ensurePiModels(pi, file);
+    ensureOmpModels(omp, file);
 
-    const root = JSON.parse(fs.readFileSync(file, "utf-8"));
+    const root = yaml.load(fs.readFileSync(file, "utf-8")) as Record<string, any>;
     expect(root.providers.other.baseUrl).toBe("https://x");
     expect(root.providers.custom.baseUrl).toBe("https://gateway");
   });
 
   it("未配置 provider / 缺 base_url 时不写文件；无 model_id 时仍注册 provider，models 为空", () => {
     const dir = tmpdir();
-    const file = path.join(dir, "models.json");
+    const file = path.join(dir, "models.yml");
 
-    ensurePiModels({}, file); // 无 provider
+    ensureOmpModels({}, file); // 无 provider
     expect(fs.existsSync(file)).toBe(false);
 
-    ensurePiModels(
+    ensureOmpModels(
       { provider: { id: "custom", model_id: "m" } }, // 缺 base_url
       file,
     );
     expect(fs.existsSync(file)).toBe(false);
 
-    // 无 model_id（也没有角色模型）：provider 照样注册（base_url/api_key 生效），只是没有可用模型，
-    // 由 pi 报错，编排器在启动告警里提示。
-    ensurePiModels(
+    ensureOmpModels(
       { provider: { id: "custom", base_url: "https://g" } },
       file,
     );
-    const root = JSON.parse(fs.readFileSync(file, "utf-8"));
+    const root = yaml.load(fs.readFileSync(file, "utf-8")) as Record<string, any>;
     expect(root.providers.custom.baseUrl).toBe("https://g");
     expect(root.providers.custom.models).toEqual([]);
   });
 
   it("损坏的原文件不炸：从空结构重建", () => {
     const dir = tmpdir();
-    const file = path.join(dir, "models.json");
-    fs.writeFileSync(file, "{ 不是合法 json");
-    ensurePiModels(
+    const file = path.join(dir, "models.yml");
+    fs.writeFileSync(file, ":\n  - [不是合法 yaml");
+    ensureOmpModels(
       { provider: { id: "custom", base_url: "https://g", model_id: "m" } },
       file,
     );
-    const root = JSON.parse(fs.readFileSync(file, "utf-8"));
+    const root = yaml.load(fs.readFileSync(file, "utf-8")) as Record<string, any>;
     expect(root.providers.custom.baseUrl).toBe("https://g");
   });
 });
 
-describe("effectivePiModel", () => {
+describe("effectiveOmpModel", () => {
   it("无 provider / 缺 model_id 返回空串", () => {
-    expect(effectivePiModel({})).toBe("");
-    expect(effectivePiModel({ provider: { id: "custom" } })).toBe("");
-    expect(effectivePiModel({ provider: { model_id: "m" } })).toBe("gateway/m");
+    expect(effectiveOmpModel({})).toBe("");
+    expect(effectiveOmpModel({ provider: { id: "custom" } })).toBe("");
+    expect(effectiveOmpModel({ provider: { model_id: "m" } })).toBe("gateway/m");
   });
 
   it("拼成 <provider>/<model_id>", () => {
-    expect(effectivePiModel({ provider: { id: "custom", model_id: "claude-opus-4-8" } }))
+    expect(effectiveOmpModel({ provider: { id: "custom", model_id: "claude-opus-4-8" } }))
       .toBe("custom/claude-opus-4-8");
   });
 
   it("model_id 已带 '/' 时原样返回", () => {
-    expect(effectivePiModel({ provider: { id: "custom", model_id: "custom/claude-opus-4-8" } }))
+    expect(effectiveOmpModel({ provider: { id: "custom", model_id: "custom/claude-opus-4-8" } }))
       .toBe("custom/claude-opus-4-8");
   });
 });
@@ -5536,8 +5654,9 @@ describe("provider 不可用分类、全局冷却与历史误阻塞恢复", () =
   });
 
   it("isRecoverableProviderBlock：只认显式 provider 错误，并排除任何工作区/P4/Git 证据", () => {
-    const providerReason = 'Pi provider error: 429 {"error":{"message":"API Key 额度已用完"}}';
+    const providerReason = 'OMP provider error: 429 {"error":{"message":"API Key 额度已用完"}}';
     expect(isRecoverableProviderBlock(providerReason)).toBe(true);
+    expect(isRecoverableProviderBlock('Pi provider error: 429 {"error":{"message":"历史记录"}}')).toBe(true);
     // 含 cleanup / P4 / Git 二次证据的一律不许恢复（可能混入真实遗留改动）
     expect(isRecoverableProviderBlock(`${providerReason}；Git 自动分支清理失败`)).toBe(false);
     expect(isRecoverableProviderBlock(`${providerReason}；P4 服务当前不可用`)).toBe(false);
@@ -5546,7 +5665,7 @@ describe("provider 不可用分类、全局冷却与历史误阻塞恢复", () =
     expect(isRecoverableProviderBlock("Git 工作区存在未提交改动")).toBe(false);
     expect(isRecoverableProviderBlock("default changelist 存在未登记的本地改动")).toBe(false);
     // 刻意不匹配泛化的 stopReason=error（无法区分 provider 与其它异常）
-    expect(isRecoverableProviderBlock("Pi provider returned stopReason=error")).toBe(false);
+    expect(isRecoverableProviderBlock("OMP provider returned stopReason=error")).toBe(false);
     expect(isRecoverableProviderBlock("")).toBe(false);
     expect(isRecoverableProviderBlock(undefined)).toBe(false);
     // 词边界：模型文本里的 async 不能被当成 p4 sync 证据而漏恢复
@@ -5560,8 +5679,8 @@ describe("provider 不可用分类、全局冷却与历史误阻塞恢复", () =
     stubMyBugs(w, [bug]);
     stubTapd(w, { addComment: async () => {} } as unknown as FakeTapd);
     vi.spyOn(P4Client.prototype, "opened").mockResolvedValue([]);
-    vi.spyOn(PiAgent.prototype, "run").mockRejectedValue(new ProviderUnavailableError(
-      'Pi provider error: 429 {"error":{"message":"API Key 额度已用完，请使用还有额度的Key"}}',
+    vi.spyOn(OmpAgent.prototype, "run").mockRejectedValue(new ProviderUnavailableError(
+      'OMP provider error: 429 {"error":{"message":"API Key 额度已用完，请使用还有额度的Key"}}',
       "quota",
     ));
 
@@ -5590,8 +5709,8 @@ describe("provider 不可用分类、全局冷却与历史误阻塞恢复", () =
     stubMyBugs(w, [bug]);
     stubTapd(w, { addComment: async () => {} } as unknown as FakeTapd);
     vi.spyOn(P4Client.prototype, "opened").mockResolvedValue([]);
-    const run = vi.spyOn(PiAgent.prototype, "run").mockRejectedValue(
-      new ProviderUnavailableError("Pi provider error: 429 Too Many Requests", "transient"),
+    const run = vi.spyOn(OmpAgent.prototype, "run").mockRejectedValue(
+      new ProviderUnavailableError("OMP provider error: 429 Too Many Requests", "transient"),
     );
 
     await w.processBug(bug);
@@ -5697,8 +5816,8 @@ describe("provider 不可用分类、全局冷却与历史误阻塞恢复", () =
     stubMyBugs(w, [first, second]);
     stubTapd(w, { addComment: async () => {} } as unknown as FakeTapd);
     vi.spyOn(P4Client.prototype, "opened").mockResolvedValue([]);
-    const run = vi.spyOn(PiAgent.prototype, "run").mockRejectedValue(
-      new ProviderUnavailableError("Pi provider error: 429 Too Many Requests", "transient"),
+    const run = vi.spyOn(OmpAgent.prototype, "run").mockRejectedValue(
+      new ProviderUnavailableError("OMP provider error: 429 Too Many Requests", "transient"),
     );
 
     expect(await w.processNext()).toBe(true);       // 第一单撞上 provider 故障
@@ -5744,8 +5863,8 @@ describe("provider 不可用分类、全局冷却与历史误阻塞恢复", () =
     stubMyBugs(w, [bug]);
     stubTapd(w, { addComment: async () => {} } as unknown as FakeTapd);
     vi.spyOn(P4Client.prototype, "opened").mockResolvedValue([]);
-    vi.spyOn(PiAgent.prototype, "run").mockRejectedValue(
-      new ProviderUnavailableError("Pi provider error: 429 Too Many Requests", "transient"),
+    vi.spyOn(OmpAgent.prototype, "run").mockRejectedValue(
+      new ProviderUnavailableError("OMP provider error: 429 Too Many Requests", "transient"),
     );
     await w.processBug(bug);
     expect(w.store.activeProviderCooldown()).not.toBeNull();
@@ -5783,11 +5902,11 @@ describe("provider 不可用分类、全局冷却与历史误阻塞恢复", () =
     const broadMatch = makeBug({ id: "1123456780001254293" });
     w.store.upsertJob(providerBlocked, {
       agent_state: "blocked_workspace", attempts: 0,
-      failure_reason: 'Pi provider error: 429 {"error":{"message":"API Key 额度已用完，请使用还有额度的Key"}}',
+      failure_reason: 'OMP provider error: 429 {"error":{"message":"API Key 额度已用完，请使用还有额度的Key"}}',
     });
     w.store.upsertJob(cleanupBlocked, {
       agent_state: "blocked_workspace", attempts: 0,
-      failure_reason: "Pi provider error: 429 额度已用完；Git 自动分支清理失败",
+      failure_reason: "OMP provider error: 429 额度已用完；Git 自动分支清理失败",
     });
     w.store.upsertJob(p4Blocked, {
       agent_state: "blocked_workspace", attempts: 0,
@@ -5795,7 +5914,7 @@ describe("provider 不可用分类、全局冷却与历史误阻塞恢复", () =
     });
     w.store.upsertJob(broadMatch, {
       agent_state: "blocked_workspace", attempts: 0,
-      failure_reason: "Pi provider returned stopReason=error",
+      failure_reason: "OMP provider returned stopReason=error",
     });
 
     const reconcile = () => (w as unknown as { reconcileStaleInProgress(): void }).reconcileStaleInProgress();
@@ -5822,7 +5941,7 @@ describe("provider 不可用分类、全局冷却与历史误阻塞恢复", () =
     stubMyBugs(w, [bug]);
     stubTapd(w, { addComment: async () => {} } as unknown as FakeTapd);
     vi.spyOn(P4Client.prototype, "opened").mockResolvedValue([]);
-    vi.spyOn(PiAgent.prototype, "run").mockRejectedValue(
+    vi.spyOn(OmpAgent.prototype, "run").mockRejectedValue(
       new AgentInfrastructureError("required MCP 预检失败: unreal_mcp: 未启用"),
     );
 
@@ -5851,9 +5970,9 @@ describe("provider 不可用分类、全局冷却与历史误阻塞恢复", () =
     vi.spyOn(P4Client.prototype, "edit").mockResolvedValue("");
     // cleanup 撤销失败 → p4CleanupError → 升级为工作区阻塞
     vi.spyOn(P4Client.prototype, "revertUnchanged").mockRejectedValue(new Error("p4 revert 失败"));
-    vi.spyOn(PiAgent.prototype, "run")
+    vi.spyOn(OmpAgent.prototype, "run")
       .mockResolvedValueOnce(makeInvestigation("project:Real.ts")) // 调查成功
-      .mockRejectedValue(new ProviderUnavailableError("Pi provider error: 429 Too Many Requests", "transient"));
+      .mockRejectedValue(new ProviderUnavailableError("OMP provider error: 429 Too Many Requests", "transient"));
 
     await w.processBug(bug);
 
@@ -5877,9 +5996,9 @@ describe("provider 不可用分类、全局冷却与历史误阻塞恢复", () =
     // 真实时序：人工在**模型调用期间**点「重试」（解除冷却、推进 generation），
     // 之后模型调用才带着 provider 错误迟到返回。若在 recordAttemptEnd 里才 retry，
     // 那时冷却已经开过、generation 比对也已结束，就测不到防迟到逻辑。
-    vi.spyOn(PiAgent.prototype, "run").mockImplementation(async () => {
+    vi.spyOn(OmpAgent.prototype, "run").mockImplementation(async () => {
       await w.retryBug(bug.id);
-      throw new ProviderUnavailableError("Pi provider error: 429 Too Many Requests", "transient");
+      throw new ProviderUnavailableError("OMP provider error: 429 Too Many Requests", "transient");
     });
 
     await w.processBug(bug);
@@ -5916,8 +6035,8 @@ describe("provider 不可用分类、全局冷却与历史误阻塞恢复", () =
     vi.spyOn(P4Client.prototype, "forkForCleanup").mockReturnValue({
       opened: async () => { throw new P4ConnectionError("P4 offline"); },
     } as unknown as P4Client);
-    vi.spyOn(PiAgent.prototype, "run").mockRejectedValue(
-      new ProviderUnavailableError("Pi provider error: 429 Too Many Requests", "transient"),
+    vi.spyOn(OmpAgent.prototype, "run").mockRejectedValue(
+      new ProviderUnavailableError("OMP provider error: 429 Too Many Requests", "transient"),
     );
 
     await w.processBug(bug);
@@ -5957,8 +6076,8 @@ describe("provider 不可用分类、全局冷却与历史误阻塞恢复", () =
     // 模拟尝试期间人工点了「跳过」
     (w as unknown as { recordAttemptEnd: (id: string) => Promise<string[]> }).recordAttemptEnd =
       async (id: string) => { w.store.updateJob(id, { agent_state: "skipped" }); return []; };
-    vi.spyOn(PiAgent.prototype, "run").mockRejectedValue(
-      new ProviderUnavailableError("Pi provider error: 429 Too Many Requests", "transient"),
+    vi.spyOn(OmpAgent.prototype, "run").mockRejectedValue(
+      new ProviderUnavailableError("OMP provider error: 429 Too Many Requests", "transient"),
     );
 
     await w.processBug(bug);
@@ -5989,7 +6108,7 @@ describe("provider 不可用分类、全局冷却与历史误阻塞恢复", () =
     const bug = makeBug();
     stubMyBugs(w, [bug]);
     stubTapd(w, { addComment: async () => {} } as unknown as FakeTapd);
-    const run = vi.spyOn(PiAgent.prototype, "run");
+    const run = vi.spyOn(OmpAgent.prototype, "run");
     w.store.setProviderCooldown({ until_ms: Date.now() - 1, kind: "transient", reason: "限流", failures: 3 });
 
     await w.processBug(bug);

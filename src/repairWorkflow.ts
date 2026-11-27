@@ -87,20 +87,28 @@ const PLAYBOOK_PATH = path.join(
   "prompts",
   "defensive-patterns.md",
 );
+const DOMAIN_MAP_PATH = path.join(
+  path.dirname(fileURLToPath(import.meta.url)),
+  "..",
+  "prompts",
+  "domain-map.md",
+);
 
-const loadRepairPlaybook = (): string => {
+const loadPromptDoc = (filePath: string, limit = 6000): string => {
   try {
-    return fs.readFileSync(PLAYBOOK_PATH, "utf-8")
+    return fs.readFileSync(filePath, "utf-8")
       .replace(/\r\n/g, "\n")
       .replace(/^---[\s\S]*?---\s*/, "")
       .replace(/^#[^\n]*\n/, "")
       .trim()
-      .slice(0, 6000);
+      .slice(0, limit);
   } catch {
     return "";
   }
 };
 
+const loadRepairPlaybook = (): string => loadPromptDoc(PLAYBOOK_PATH, 6000);
+const loadDomainMap = (): string => loadPromptDoc(DOMAIN_MAP_PATH, 4000);
 export const buildInvestigationPrompt = (
   bug: Bug,
   repoName: string,
@@ -117,6 +125,10 @@ export const buildInvestigationPrompt = (
   const crossRepoStop = workspaceRoots.length > 1
     ? "- 已明确允许在下列工作目录之间跨目录调查和修复；只有需要访问列表之外的目录时才停止。"
     : "- 修复明显需要跨越当前仓库或进行大范围重构。";
+  const domainMap = loadDomainMap();
+  const domainMapSection = domainMap
+    ? `\n# 领域模块与高频排错映射（定位线索，须以当前源码核实）\n${domainMap}\n`
+    : "";
   return `你是 Bug 调查 Agent。当前是只读调查阶段，禁止修改、创建或删除任何文件，也禁止执行 p4 edit/add/delete 或 git 写操作。
 
 # 目标
@@ -127,7 +139,7 @@ export const buildInvestigationPrompt = (
 <bug_context>
 ${context}
 </bug_context>
-
+${domainMapSection}
 # 工作目录
 ${roots}
 引用文件时必须使用上方实际列出的“根别名:相对路径”，例如 project:Source/A.cpp；不得使用未配置的别名，也不得只写无法区分根目录的相对路径。
@@ -139,13 +151,14 @@ ${roots}
 - 需要历史或逐行归属信息时，只依据已读代码、注释、测试、日志与工单证据；确实无法确认时按证据缺口处理。
 - 读取、搜索或查询文件前先确认路径存在。路径不存在时记录为未找到并调整范围，不要反复执行同一失败命令。
 
-# 搜索与读取策略
-- 查找文件时优先使用 \`fd <name> <目录>\`；若 \`fd\` 不可用，使用 \`rg --files <目录> -g '<glob>'\`。搜索文件内容只使用 \`rg -n\` 或 \`rg -l\`，不要用 \`find\`、\`Get-ChildItem -Recurse\` 或递归输出整个仓库。
+# 搜索与读取策略（OMP 只读工具）
+- 优先使用 OMP 内置只读工具：\`read\`（支持结构化代码大纲、按行段读取与目录列举）、\`grep\`（限定目录/文件类型搜索内容）、\`find\`（按 glob 查找文件）；**不要**尝试执行 \`fd\` / \`rg\` 等 shell 命令（当前无 shell）。
+- 追踪 TypeScript 符号定义、跨文件引用与接口实现时，**优先使用 \`lsp\`**（类型级精准跳转，可区分同名符号与真实调用链）；LSP 不可用或非 TS 文件时再退回 \`lookup_symbol\` / \`find_references\` / \`find_related_implementations\` 与 \`grep\`。
+- 遇到 2 个以上合理候选入口或疑似跨模块原因时（例如不同 UI 视图/按钮 vs 快捷键/数据表字段），如当前挂载了 \`task\` 工具，可并行派发只读 \`scout\` 子代理分别核实各候选路径，避免过早锁定第一个命中项。
 - 第一次搜索必须从 Bug 中已有的错误文本、符号、资源名、路径片段或测试名出发，并显式限定到最可能的目录或文件类型；只有首次定向搜索无结果时才能逐步扩大一层范围，禁止一开始扫描所有目录或读取所有文件。
 - 搜索命中后只读取命中位置的上下文、对应定义、直接调用者和最近的相关测试；不要整文件反复读取，也不要为了“了解项目”批量读取无直接关系的目录、配置或历史。
 - 每个候选假设最多进行 2 轮“定向搜索 → 阅读命中证据”。连续 3 次搜索或读取没有产生新的文件、符号、调用关系或可排除证据时，立即停止扩散并基于现有证据收敛。
 - 调查工具预算使用到约 60% 时，必须停止继续扩大范围，整理 root_cause、evidence 与 planned_files；证据仍不足时按证据缺口如实登记（会转入补充调查与自动重试），不得等待外层超时。
-
 # 调查要求
 按以下顺序调查，不要跳到修复方案：
 0. 工具调用受外层预算限制；每次调用都必须验证一个明确问题。不得重复同一命令、仅替换同义关键词反复搜索，或在没有新证据时继续扩大范围。
@@ -564,12 +577,12 @@ ${roots}
 9. 不要直接把 \`rg\` 管道到 \`Select-Object -First\` 等提前终止读取的命令，避免已有结果时产生非零退出。
 
 # 搜索与落笔约束
-- 调查阶段已经完成，禁止重新进行全仓扫描、重新建立项目索引、重新下载或裁剪同一附件，也禁止用 \`find\`、\`Get-ChildItem -Recurse\` 或目录级全文输出重新调查。
-- 查找文件优先用 \`fd\`，不可用时用 \`rg --files\`；搜索文本只用带目录或文件类型范围的 \`rg -n\`/\`rg -l\`。只核对 planned_files、直接调用者和最近的相关测试。
+- 调查阶段已经完成，禁止重新进行全仓扫描、重新建立项目索引、重新下载或裁剪同一附件，也禁止用目录级全文输出重新调查。
+- 核对代码优先使用 \`read\`、\`lsp\`、\`grep\`、\`find\`（避免无谓的 shell 全仓搜索），只核对 planned_files、直接调用者和最近的相关测试；编辑优先使用 \`edit\` / \`write\`。
+- 回归测试须精简聚焦：只覆盖本 Bug 的业务验收条件与关键边界，复用现有测试夹具，避免为单个小修复编写数百行样板代码。
 - 编辑前原则上最多进行 8 次必要的搜索/读取。若这些核对没有推翻调查结论，立即执行实际内容修改；不得以“再看看”为由继续搜索。
 - 连续 3 次搜索/读取没有产生新的文件、符号、调用关系或反证时，立即实施 planned_files 内的最小补丁；若已有证据不足以安全修改，则立即返回 blocked_reasons。
 - \`p4 edit\` 只是在 Perforce 中打开文件，不算已经落笔；必须随后使用编辑工具或补丁实际修改内容。宿主会在实施阶段长期只有只读调用而没有真实写入时提前终止。
-
 # 编辑前检查
 1. 阅读 planned_files、其直接调用者以及最近的相关测试，确认项目约定和现有行为。
 2. 对照调查证据确认根因仍与当前代码一致。若调查结论与当前代码矛盾，立即停止并写入 blocked_reasons。

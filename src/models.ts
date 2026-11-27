@@ -128,6 +128,8 @@ export interface AgentResult {
   exit_code: number;
   log: string;
   raw_output: string;
+  /** OMP 会话 ID（启用 --session-dir 时由 session 事件采集，用于同阶段 --resume 续跑）。 */
+  session_id?: string;
 }
 
 export function hasCodeChanges(ar: AgentResult): boolean {

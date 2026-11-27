@@ -2,11 +2,11 @@
  *
  *  职责边界（与 README「工作原理」一致）：
  *  - Orchestrator（worker.ts）只负责状态机、派发与验收：每个阶段把一次独立上下文的调用
- *    派发给 Pi 子进程，然后按 P4 / Git / 验证 / 评审事实验收。
- *  - 子 Agent（Pi 子进程）只负责单一阶段；每次调用都是全新上下文，不共享会话。
+ *    派发给 OMP 子进程，然后按 P4 / Git / 验证 / 评审事实验收。
+ *  - 子 Agent（OMP 子进程）只负责单一阶段；每次调用都是全新上下文，不共享会话。
  *
- *  拓扑约束（文档约定，非运行时强制）：本工具是「两层编排」——Orchestrator → Pi 子进程。
- *  Pi 子进程没有任何回调本编排器入口（没有把 worker 暴露给 Pi 的工具/MCP/扩展），
+ *  拓扑约束（文档约定，非运行时强制）：本工具是「两层编排」——Orchestrator → OMP 子进程。
+ *  OMP 子进程没有任何回调本编排器入口（没有把 worker 暴露给 OMP 的工具/MCP/扩展），
  *  因此不存在子调用递归。只读角色（investigation / review）之间的并发是未来边界；
  *  实施、P4/Git 写入与交付必须保持串行，本轮不引入任何并行写入。
  */
@@ -33,7 +33,7 @@ export const AGENT_ROLE_ALIASES: Record<string, AgentRole> = {
  *  各角色的调用点、读写/工具边界与 timeout_s 例外，见 config.yaml / config.example.yaml 的
  *  agents.roles 段注释（recovery 例外最多：它有意不配 timeout_s，以保留三类调用各自的派生预算）。 */
 export const AGENT_ROLE_PURPOSE: Record<AgentRole, string> = {
-  // 只读：sandbox 只读 + read/grep/find/ls 白名单；用于主调查、补充核查与范围复核。
+  // 只读：sandbox 只读 + read/grep/find 白名单；用于主调查、补充核查与范围复核。
   investigation: "只读调查：定位根因、证据与最小修改范围（含补充核查与范围复核）",
   // 唯一写入角色：sandbox workspace-write，必须产生真实落笔（只读超预算会被提前终止）。
   implementation: "实施：按调查计划写入首轮修复",
@@ -50,20 +50,20 @@ export const AGENT_ROLE_PURPOSE: Record<AgentRole, string> = {
 };
 
 /** 角色可覆盖的字段。只支持能安全接入到现有调用结构的项：
- *  - model：角色模型覆盖（空 = 沿用 pi.provider 默认模型；裸模型名由 agentRoleModel 补 provider 前缀）
+ *  - model：角色模型覆盖（空 = 沿用 omp.provider 默认模型；裸模型名由 agentRoleModel 补 provider 前缀）
  *  - timeout_s：角色单次调用时限（秒，未配置 = 沿用调用点传入的 fallback：阶段预算或派生上限）
  *  收尾/补查等派生调用额外套用 min(角色时限, 派生上限)，所以配 timeout_s 只能收紧、不会放大收尾预算；
  *  recovery 正因三类调用预算规则不同而默认留空，以保留各自的派生预算。
  *  sandbox / tools 是各阶段的硬约束（只读阶段必须只读），不接受配置放宽。 */
 export const AGENT_ROLE_SETTINGS_FIELDS = ["model", "timeout_s"] as const;
 
-/** 两层编排中「子 Agent」这一层的深度：Orchestrator = 0，Pi 子进程 = 1。 */
+/** 两层编排中「子 Agent」这一层的深度：Orchestrator = 0，OMP 子进程 = 1。 */
 export const SUB_AGENT_ORCHESTRATION_DEPTH = 1;
 /** 两层编排的最大深度（拓扑声明：不提供任何递归派发入口）。 */
 export const ORCHESTRATION_MAX_DEPTH = 2;
 
 export interface AgentRoleSettings {
-  /** 角色模型覆盖；空/未配置 = 沿用 pi.provider 默认模型（读取统一走 agentRoleModel）。 */
+  /** 角色模型覆盖；空/未配置 = 沿用 omp.provider 默认模型（读取统一走 agentRoleModel）。 */
   model?: string;
   /** 角色单次调用时限（秒）；未配置 = 沿用调用点给出的 fallback（见 agentRoleTimeoutS）。
    *  派生调用（收尾/补查）还会被 min(角色时限, 派生上限) 再收紧，见 agentRoleTimeoutS 注释。 */
@@ -128,7 +128,7 @@ export function parseAgentsConfig(raw: unknown): AgentsConfig {
     }
     const entry = value as Record<string, unknown>;
     const settings: AgentRoleSettings = {};
-    // 显式写了 model（哪怕留空）也算一次有效配置：空串 = 沿用 pi.provider 默认模型。
+    // 显式写了 model（哪怕留空）也算一次有效配置：空串 = 沿用 omp.provider 默认模型。
     // 保留这个条目是必要的——coordinator 的启用判定读的就是「角色条目是否存在」，
     // 而示例配置正是用 `model: ''` 这种写法启用它（空值本身不改变模型选择）。
     if (entry.model !== undefined && entry.model !== null) {
@@ -168,26 +168,26 @@ export function agentRoleSettings(cfg: Config, role: AgentRole): AgentRoleSettin
  *
  *  注意口径：`agents.roles` 里写过但**没有任何有效字段**的条目会被 parseAgentsConfig 丢弃
  *  （沿用既有规则：空值不产生行为差异），因此这里判断的是「配置有效」，不是「出现过这个键」。
- *  想让 coordinator 生效请写 `model:`（留空即用 pi.provider 默认模型）或 `timeout_s:`。 */
+ *  想让 coordinator 生效请写 `model:`（留空即用 omp.provider 默认模型）或 `timeout_s:`。 */
 export function agentRoleEnabled(cfg: Config, role: AgentRole): boolean {
   return Boolean(cfg.agents?.roles?.[role]);
 }
 
-/** 角色模型：空字符串 = 未配置（沿用 pi.provider 默认模型）。
+/** 角色模型：空字符串 = 未配置（沿用 omp.provider 默认模型）。
  *  只写裸模型名时自动补 provider 前缀；全部角色（含 review）共用这一套语义。 */
 export function agentRoleModel(cfg: Config, role: AgentRole): string {
   const configured = agentRoleSettings(cfg, role)?.model?.trim() ?? "";
   if (!configured) return "";
   if (configured.includes("/")) return configured;
-  const providerId = cfg.pi?.provider ? (cfg.pi.provider.id?.trim() || "gateway") : "";
+  const providerId = cfg.omp?.provider ? (cfg.omp.provider.id?.trim() || "gateway") : "";
   return providerId ? `${providerId}/${configured}` : configured;
 }
 
-/** 该角色最终真正会调用到的模型：角色模型覆盖 > pi.provider 默认模型（回退）。
- *  解析顺序与 PiAgent.run 逐字一致（`opts.model` > 角色配置 > provider 默认），
- *  因此「展示的模型」与「调用时传给 pi 的模型」同源。
+/** 该角色最终真正会调用到的模型：角色模型覆盖 > omp.provider 默认模型（回退）。
+ *  解析顺序与 OmpAgent.run 逐字一致（`opts.model` > 角色配置 > provider 默认），
+ *  因此「展示的模型」与「调用时传给 omp 的模型」同源。
  *
- *  fallbackModel 由调用方传入（通常是 agent.ts 的 effectivePiModel(cfg.pi)）：
+ *  fallbackModel 由调用方传入（通常是 agent.ts 的 effectiveOmpModel(cfg.omp)）：
  *  角色层不 import agent.ts，避免 config/角色 ←→ agent 的运行时循环依赖。
  *  注意语义：返回值只说明「按当前配置这次调用会用哪个模型」，**不代表这次调用真的发生过**；
  *  事后核对真实调用过的模型请看审计里的 agent_input（worker 的 actual_models 口径）。 */
@@ -206,7 +206,7 @@ export interface AgentRoleModelSummaryEntry {
   model: string;
   /** 该角色按当前配置实际会调用的模型（model || 默认回退模型）。 */
   effective_model: string;
-  /** true = effective_model 来自 pi.provider 默认回退，而不是角色自己的配置。 */
+  /** true = effective_model 来自 omp.provider 默认回退，而不是角色自己的配置。 */
   uses_default_model: boolean;
   /** 角色单次调用时限（秒）；未配置时为 undefined（沿用调用点的阶段预算）。 */
   timeout_s?: number;
@@ -214,7 +214,7 @@ export interface AgentRoleModelSummaryEntry {
 
 /** 全部角色的模型配置摘要（固定按 AGENT_ROLES 顺序，未配置的角色也会列出并标记 configured=false）。
  *  口径与 agentRoleEffectiveModel / agentRoleSnapshot 一致，供设置页展示「角色 -> 模型」，
- *  避免把 pi.provider 默认模型误读成「任务实际用的模型」。 */
+ *  避免把 omp.provider 默认模型误读成「任务实际用的模型」。 */
 export function agentRoleModelSummary(cfg: Config, fallbackModel: string): AgentRoleModelSummaryEntry[] {
   return AGENT_ROLES.map((role) => {
     const settings = agentRoleSettings(cfg, role);
@@ -245,7 +245,7 @@ export function agentRoleTimeoutS(cfg: Config, role: AgentRole, fallback: number
 }
 
 /** 角色覆盖快照（写入尝试审计元数据，便于事后核对本次用了模型/时限、以及哪些角色被显式配置过）。
- *  `model: ""` 会原样保留：它表示「该角色被显式启用但沿用 pi.provider 默认模型」，
+ *  `model: ""` 会原样保留：它表示「该角色被显式启用但沿用 omp.provider 默认模型」，
  *  与「角色压根没配置」是两种状态（coordinator 的启用判定就依赖这个区别），审计里必须能分辨。 */
 export function agentRoleSnapshot(cfg: Config): Record<string, AgentRoleSettings> {
   const out: Record<string, AgentRoleSettings> = {};
@@ -260,13 +260,13 @@ export function agentRoleSnapshot(cfg: Config): Record<string, AgentRoleSettings
   return out;
 }
 
-/** 角色模型里「属于某个 provider」的模型 id 集合（供 pi models.json 注册时动态收集）。
+/** 角色模型里「属于某个 provider」的模型 id 集合（供 omp models.yml 注册时动态收集）。
  *
  *  判定规则（与 agentRoleModel 的补前缀语义一致）：
  *  - `provider/model`：只有 provider 段与目标 provider 同名（大小写不敏感）才算属于它；
  *    别的 provider 的模型**绝不**被注册进本 provider（跨 provider 不误注册）。
  *  - 裸模型名（不含 "/"）：由 agentRoleModel 自动补**目标 provider** 前缀，因此归属于它。
- *  - 重复模型只保留首次出现的顺序，保证 models.json 稳定可比对。 */
+ *  - 重复模型只保留首次出现的顺序，保证 models.yml 稳定可比对。 */
 export function roleModelIdsForProvider(
   providerId: string,
   models: Array<string | undefined>,
@@ -290,7 +290,7 @@ export function roleModelIdsForProvider(
 }
 
 /** 配置里所有角色模型（已补 provider 前缀的解析结果），供 provider 注册收集。
- *  跳过空模型：空 = 沿用 pi.provider 默认模型，不产生额外注册项。 */
+ *  跳过空模型：空 = 沿用 omp.provider 默认模型，不产生额外注册项。 */
 export function configuredRoleModels(cfg: Config | undefined): string[] {
   if (!cfg) return [];
   const out: string[] = [];
@@ -301,11 +301,11 @@ export function configuredRoleModels(cfg: Config | undefined): string[] {
   return out;
 }
 
-/** 本 provider 实际会注册进 models.json 的模型 id（与 ensurePiModels 的收集口径逐字一致：
- *  pi.provider.model_id 在前，其后是归属本 provider 的角色模型，去重、保持顺序）。 */
-export function piProviderModelIds(cfg: Config): string[] {
-  const providerId = cfg.pi?.provider?.id?.trim() || "gateway";
-  const defaultModelId = (cfg.pi?.provider?.model_id ?? "").trim();
+/** 本 provider 实际会注册进 models.yml 的模型 id（与 ensureOmpModels 的收集口径逐字一致：
+ *  omp.provider.model_id 在前，其后是归属本 provider 的角色模型，去重、保持顺序）。 */
+export function ompProviderModelIds(cfg: Config): string[] {
+  const providerId = cfg.omp?.provider?.id?.trim() || "gateway";
+  const defaultModelId = (cfg.omp?.provider?.model_id ?? "").trim();
   return [...new Set([
     defaultModelId.includes("/") ? defaultModelId.slice(defaultModelId.lastIndexOf("/") + 1).trim() : defaultModelId,
     ...roleModelIdsForProvider(providerId, configuredRoleModels(cfg)),
@@ -315,12 +315,12 @@ export function piProviderModelIds(cfg: Config): string[] {
 /** 配置告警：provider 已配置却注册不出任何模型时返回可直接展示的提示（否则 null）。
  *  与 validateConfig 的其它问题同格式；只提示不阻断——provider 仍按 base_url/api_key 注册。
  *  放在角色层是为了避免 config.ts ←→ agent.ts 的运行时循环依赖（两个模块都要用这条判定）。 */
-export function piProviderModelsProblem(cfg: Config): string | null {
-  const provider = cfg.pi?.provider;
+export function ompProviderModelsProblem(cfg: Config): string | null {
+  const provider = cfg.omp?.provider;
   if (!provider?.base_url) return null;
-  if (piProviderModelIds(cfg).length) return null;
+  if (ompProviderModelIds(cfg).length) return null;
   const providerId = provider.id?.trim() || "gateway";
-  return `pi.provider（id=${providerId}）配置了 base_url，但没有 model_id，`
+  return `omp.provider（id=${providerId}）配置了 base_url，但没有 model_id，`
     + "也没有任何 agents.roles.<role>.model 属于该 provider：provider 会被注册但没有可用模型，"
     + "请补 model_id，或给角色配 agents.roles.<role>.model（裸模型名会自动补本 provider 前缀）";
 }

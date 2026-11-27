@@ -50,7 +50,7 @@ const { bugFromDict } = await import("../dist/models.js");
 const { Worker, isLegacyInvestigationNeedsInfo } = await import("../dist/worker.js");
 const { StateStore } = await import("../dist/state.js");
 const { DEFAULT_PRIORITY_WEIGHT } = await import("../dist/config.js");
-const { PiAgent } = await import("../dist/agent.js");
+const { OmpAgent } = await import("../dist/agent.js");
 const { P4Client } = await import("../dist/p4.js");
 
 const cases = [];
@@ -366,7 +366,7 @@ it("截图场景：限制与验证结果并存时，不得把限制写成已验�
 // 6) 编排链路：分流在真实 Worker 上生效（尝试次数、交付描述、评审输入）
 // ---------------------------------------------------------------------------
 const tmpdirs = [];
-const originalRun = PiAgent.prototype.run;
+const originalRun = OmpAgent.prototype.run;
 const originalP4 = {
   opened: P4Client.prototype.opened,
   sync: P4Client.prototype.sync,
@@ -379,7 +379,7 @@ const originalP4 = {
   revert: P4Client.prototype.revert,
 };
 function restorePrototypes() {
-  PiAgent.prototype.run = originalRun;
+  OmpAgent.prototype.run = originalRun;
   Object.assign(P4Client.prototype, originalP4);
 }
 
@@ -410,7 +410,7 @@ function makeWorker(repoDir) {
     exclude_status: ["resolved", "closed", "rejected"],
     priority_weight: { ...DEFAULT_PRIORITY_WEIGHT },
     workspaces: [{ workspace_id: "111", owner: "me", repos: [{ name: "r", path: repoDir, verify_cmds: [] }], default_repo: "" }],
-    pi: { provider: undefined }, p4: {}, web: {}, tapd: {}, config_path: "",
+    omp: { provider: undefined }, p4: {}, web: {}, tapd: {}, config_path: "",
   };
   const worker = new Worker(cfg, store);
   // 工单 workspace_id 决定取用哪个客户端；这里让两者都能命中同一个假客户端。
@@ -470,7 +470,7 @@ async function runScenario({ results, opened = [DEPOT_MAP], repoDir }) {
   worker.__bugs = [bug];
   const calls = [];
   installP4(opened);
-  PiAgent.prototype.run = async (opts) => {
+  OmpAgent.prototype.run = async (opts) => {
     calls.push(opts);
     return results[calls.length - 1](opts);
   };
@@ -493,7 +493,7 @@ it("链路：业务未决问题先走补充调查；补查收敛后进入实施�
     ],
   });
   assert.equal(calls.length, 3, "调查 → 定向补查 → 实施，不被 needs_info 中断");
-  assert.deepEqual(calls[1].tools, ["read", "grep", "find", "ls"], "第二轮必须是只读补充调查");
+  assert.deepEqual(calls[1].tools, ["read", "grep", "find", "lsp"], "第二轮必须是只读补充调查");
   assert.ok(calls[1].prompt.includes(INVESTIGATION_UNCONVERGED_PREFIX), "补查提示必须带上未收敛缺口");
   assert.equal(worker.store.getJob(bug.id)?.agent_state, "candidate");
 });
@@ -609,7 +609,7 @@ it("链路：重试耗尽后判 failed，仍不进入人工出口", async () => 
   worker.__bugs = [bug];
   installP4([]);
   const calls = [];
-  PiAgent.prototype.run = async (opts) => { calls.push(opts); return neverConverges(); };
+  OmpAgent.prototype.run = async (opts) => { calls.push(opts); return neverConverges(); };
   await worker.processBug(bug);
   restorePrototypes();
   assert.equal(calls.length, 2, "仍先做一轮定向补查");
@@ -672,7 +672,7 @@ it("链路：启用评审时限制进入评审提示，并要求列入 unverifie
   worker.__bugs = [bug];
   installP4([DEPOT_MAP]);
   const calls = [];
-  PiAgent.prototype.run = async (opts) => {
+  OmpAgent.prototype.run = async (opts) => {
     calls.push(opts);
     if (calls.length === 1) return makeResult({ raw_output: investigationOutput({ verification_limitations: [limitation] }) });
     if (calls.length === 2) return makeResult({ changed_files: ["project:Map.ts"], summary: "改用地图ID比较" });
@@ -744,14 +744,14 @@ it("链路：继续调查提示收到上一轮 validation_errors，断点 open_q
     blocked_reasons: ["未读取标记创建调用者"],
   })}` });
   const calls = [];
-  PiAgent.prototype.run = async (opts) => { calls.push(opts); return incomplete(); };
+  OmpAgent.prototype.run = async (opts) => { calls.push(opts); return incomplete(); };
   await worker.processBug(bug);
   const saved = JSON.parse(String(worker.store.getJob(bug.id)?.retry_evidence))[0];
   assert.ok(saved.investigation.validation_errors.join().includes("未读取标记创建调用者"));
   assert.ok(!saved.investigation_progress.open_questions.join().includes("调查证据尚未收敛"));
 
   calls.length = 0;
-  PiAgent.prototype.run = async (opts) => { calls.push(opts); throw new Error("探针结束"); };
+  OmpAgent.prototype.run = async (opts) => { calls.push(opts); throw new Error("探针结束"); };
   await worker.processBug(bug);
   restorePrototypes();
   const resumed = calls[0].prompt;
@@ -773,7 +773,7 @@ it("迁移判定：只认旧调查出口的固定外壳，绝不命中准入层�
   assert.equal(isLegacyInvestigationNeedsInfo("只读调查无法在无人工确认的情况下继续（不消耗修复尝试次数）: 其它缺口"), false);
   assert.equal(isLegacyInvestigationNeedsInfo("问题描述过短；缺少复现步骤或可复现信号；缺少预期结果"), false);
   assert.equal(isLegacyInvestigationNeedsInfo("涉及需人工处理的资源或工具: 协议"), false);
-  assert.equal(isLegacyInvestigationNeedsInfo("Agent 调用超时(1800s): pi"), false);
+  assert.equal(isLegacyInvestigationNeedsInfo("Agent 调用超时(1800s): omp"), false);
   assert.equal(isLegacyInvestigationNeedsInfo(""), false);
 });
 

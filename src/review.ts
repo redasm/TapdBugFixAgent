@@ -1,6 +1,6 @@
 /** 独立只读评审协议：基于目标、调查证据、机器验证和完整 diff 输出可执行 findings。 */
 
-import { effectivePiModel, extractFinalJson } from "./agent.js";
+import { effectiveOmpModel, extractFinalJson } from "./agent.js";
 import { agentRoleEffectiveModel } from "./agentRoles.js";
 import type { Config } from "./config.js";
 import type { Bug } from "./models.js";
@@ -8,11 +8,11 @@ import type { InvestigationResult } from "./repairWorkflow.js";
 import { buildBugContext, formatBugContext } from "./quality.js";
 import { formatRepairContract } from "./repairContract.js";
 
-/** Reviewer 模型的唯一解析入口：agents.roles.review.model > pi.provider 默认模型。
+/** Reviewer 模型的唯一解析入口：agents.roles.review.model > omp.provider 默认模型。
  *  旧的 review.model 已移除；需要独立评审模型时只配置 agents.roles.review.model。
- *  允许只写裸模型名（由 agentRoleModel 自动补 provider 前缀），空值 = 沿用 pi.provider 默认。 */
+ *  允许只写裸模型名（由 agentRoleModel 自动补 provider 前缀），空值 = 沿用 omp.provider 默认。 */
 export function reviewerModel(config: Config): string {
-  return agentRoleEffectiveModel(config, "review", effectivePiModel(config.pi));
+  return agentRoleEffectiveModel(config, "review", effectiveOmpModel(config.omp));
 }
 
 export type FindingSeverity = "low" | "medium" | "high";

@@ -9,10 +9,10 @@ import {
   saveSettingsOverrides,
   webToken,
   type Config,
-  type PiProviderConfig,
+  type OmpProviderConfig,
   type SettingsOverrides,
 } from "../config.js";
-import { effectivePiModel, effectivePiProviderId } from "../agent.js";
+import { effectiveOmpModel, effectiveOmpProviderId } from "../agent.js";
 import { agentRoleModelSummary } from "../agentRoles.js";
 import type { StateStore } from "../state.js";
 import type { Worker } from "../worker.js";
@@ -32,33 +32,37 @@ const _VALID_ACTIONS = new Set(["start", "stop", "pause", "resume"]);
 
 /** GET /api/settings 的脱敏视图：密钥只回传"是否已设置"，绝不回传明文。 */
 function settingsForWeb(config: Config): Record<string, unknown> {
-  const p = config.pi.provider;
+  const p = config.omp.provider;
   const tapd = config.tapd as Record<string, unknown>;
   /** 默认回退模型口径：没配 agents.roles.<role>.model 的角色会回落到它。
    *  字段名 effective_model 保留（前端/脚本已依赖），但它的含义只是「默认回退」，
    *  不是「任务实际用的模型」——实际调用过的 role/model 只在任务详情的 actual_models 里。 */
-  const defaultModel = effectivePiModel(config.pi);
+  const defaultModel = effectiveOmpModel(config.omp);
   return {
     review: {
       enabled: config.review.enabled,
       max_fix_rounds: config.review.max_fix_rounds,
     },
-    pi: {
+    omp: {
       effective_model: defaultModel,
       default_model: defaultModel,
       // 角色模型配置摘要（后端已解析成最终生效值，未配置的角色也列出）：不含任何密钥。
       agent_roles: agentRoleModelSummary(config, defaultModel),
       provider: p
         ? {
-            id: effectivePiProviderId(config.pi),
+            id: effectiveOmpProviderId(config.omp),
             base_url: p.base_url ?? "",
+            api: p.api ?? "anthropic-messages",
             api_key_env: p.api_key_env ?? "",
             auth_header: p.auth_header ?? true,
             model_id: p.model_id ?? "",
             reasoning: p.reasoning ?? true,
             context_window: p.context_window ?? 200000,
             max_tokens: p.max_tokens ?? 32000,
-            has_api_key: !!(p.api_key || process.env[p.api_key_env || "PI_API_KEY"]),
+            has_api_key: !!(
+              p.api_key
+              || (p.api_key_env ? process.env[p.api_key_env] : (process.env.OMP_API_KEY || process.env.PI_API_KEY))
+            ),
           }
         : null,
     },
@@ -87,11 +91,11 @@ function settingsFromBody(body: Record<string, unknown>): SettingsOverrides {
     review.max_fix_rounds = Math.max(0, Number(reviewRaw.max_fix_rounds));
   }
   if (Object.keys(review).length) ov.review = review;
-  const prov = (body.pi ?? {}) as Record<string, unknown>;
+  const prov = (body.omp ?? {}) as Record<string, unknown>;
   const provRaw = (prov.provider ?? {}) as Record<string, unknown>;
   if (Object.keys(provRaw).length) {
-    const pv: Partial<PiProviderConfig> = {};
-    for (const k of ["id", "base_url", "api_key_env", "api_key", "model_id"] as const) {
+    const pv: Partial<OmpProviderConfig> = {};
+    for (const k of ["id", "base_url", "api", "api_key_env", "api_key", "model_id"] as const) {
       const v = provRaw[k];
       if (typeof v === "string" && v !== "") pv[k] = v;
     }
@@ -102,7 +106,7 @@ function settingsFromBody(body: Record<string, unknown>): SettingsOverrides {
       const v = provRaw[k];
       if (v !== undefined && v !== null && v !== "") pv[k] = Number(v);
     }
-    ov.pi = { provider: pv };
+    ov.omp = { provider: pv };
   }
   const p4Raw = (body.p4 ?? {}) as Record<string, unknown>;
   const p4: Record<string, string> = {};

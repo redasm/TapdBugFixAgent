@@ -172,13 +172,13 @@ export function mcpServerNamesMatchingText(configs: McpServersConfig, text: stri
   );
 }
 
-export function piMcpToolName(server: string, tool: string): string {
+export function ompMcpToolName(server: string, tool: string): string {
   return `${server}_${tool}`.replace(/[^a-zA-Z0-9_]/g, "_");
 }
 
-export function piReadOnlyMcpTools(servers: ResolvedMcpServer[]): string[] {
+export function ompReadOnlyMcpTools(servers: ResolvedMcpServer[]): string[] {
   return servers.flatMap((server) =>
-    (server.enabledTools ?? []).map((tool) => piMcpToolName(server.name, tool)),
+    (server.enabledTools ?? []).map((tool) => ompMcpToolName(server.name, tool)),
   );
 }
 

@@ -86,6 +86,8 @@ export interface PatchScopeResult {
   ok: boolean;
   changed_files: number;
   changed_lines: number;
+  prod_changed_lines: number;
+  test_changed_lines: number;
   reasons: string[];
 }
 
@@ -174,25 +176,82 @@ export async function runVerificationPipeline(
   };
 }
 
-/** 限制自动补丁范围；超过阈值转人工评审而不是把大改误标为高置信度修复。 */
+/** 判断路径是否属于测试文件（与业务源码分开统计 diff 上限，避免合理单测把最小修复顶进 manual_review）。 */
+export function isTestFilePath(filePath: string): boolean {
+  const normalized = filePath.trim().replace(/\\/g, "/");
+  if (!normalized) return false;
+  return /(?:^|\/)(?:__tests__|tests?|InGameUnitTest)\//i.test(normalized)
+    || /(?:\.test|\.spec|Test)\.[cm]?[jt]sx?$/i.test(normalized)
+    || /(?:_test|Tests?)\.(?:cpp|cc|h|hpp|cs|py|go|rs)$/i.test(normalized);
+}
+
+/** 从 unified diff（兼容 P4 `=== ... ===`、Git `diff --git` 与 `+++ / ---`）拆分业务代码与测试代码改动行数。
+ *  若 diff 不含文件头（如纯单测构造的 `+1\n+2`），默认全计为业务代码以保持严格门禁。 */
+export function splitDiffLinesByKind(unifiedDiff: string): { prodLines: number; testLines: number } {
+  let currentFile = "";
+  let prodLines = 0;
+  let testLines = 0;
+  for (const line of unifiedDiff.split(/\r?\n/)) {
+    const p4Header = /^====\s+(.+?)(?:#\d+)?\s+-\s+/.exec(line) ?? /^===\s+(.+?)(?:#\d+)?\s+-\s+/.exec(line);
+    if (p4Header) {
+      currentFile = p4Header[1].trim();
+      continue;
+    }
+    const gitHeader = /^diff --git a\/.+?\s+b\/(.+)$/.exec(line);
+    if (gitHeader) {
+      currentFile = gitHeader[1].trim();
+      continue;
+    }
+    if (line.startsWith("+++ ")) {
+      const target = line.slice(4).trim().split(/\t/)[0].replace(/^b\//, "");
+      if (target && target !== "/dev/null") currentFile = target;
+      continue;
+    }
+    if (line.startsWith("--- ")) {
+      const source = line.slice(4).trim().split(/\t/)[0].replace(/^a\//, "");
+      if (!currentFile && source && source !== "/dev/null") currentFile = source;
+      continue;
+    }
+    const isChanged = (line.startsWith("+") && !line.startsWith("+++"))
+      || (line.startsWith("-") && !line.startsWith("---"));
+    if (!isChanged) continue;
+    if (currentFile && isTestFilePath(currentFile)) testLines += 1;
+    else prodLines += 1;
+  }
+  return { prodLines, testLines };
+}
+
+/** 限制自动补丁范围；超过阈值转人工评审而不是把大改误标为高置信度修复。
+ *  业务源码行数受 `maxDiffLines` 约束；测试文件单独受 `maxTestDiffLines`（>0 时生效）约束，
+ *  防止新建合理单测文件把小范围业务修复误拦成 manual_review。 */
 export function assessPatchScope(
   files: string[],
   unifiedDiff: string,
   maxFiles: number,
   maxDiffLines: number,
+  maxTestDiffLines = 0,
 ): PatchScopeResult {
   const changedFiles = new Set(files.filter(Boolean)).size;
-  const changedLines = unifiedDiff.split(/\r?\n/).filter((line) =>
-    (line.startsWith("+") && !line.startsWith("+++"))
-    || (line.startsWith("-") && !line.startsWith("---"))).length;
+  const { prodLines, testLines } = splitDiffLinesByKind(unifiedDiff);
+  const changedLines = prodLines + testLines;
   const reasons: string[] = [];
   if (maxFiles > 0 && changedFiles > maxFiles) {
     reasons.push(`修改文件数 ${changedFiles} 超过自动修复上限 ${maxFiles}`);
   }
-  if (maxDiffLines > 0 && changedLines > maxDiffLines) {
-    reasons.push(`diff 改动行数 ${changedLines} 超过自动修复上限 ${maxDiffLines}`);
+  if (maxDiffLines > 0 && prodLines > maxDiffLines) {
+    reasons.push(`业务代码 diff 改动行数 ${prodLines} 超过自动修复上限 ${maxDiffLines}`);
   }
-  return { ok: reasons.length === 0, changed_files: changedFiles, changed_lines: changedLines, reasons };
+  if (maxTestDiffLines > 0 && testLines > maxTestDiffLines) {
+    reasons.push(`测试代码 diff 改动行数 ${testLines} 超过自动修复上限 ${maxTestDiffLines}`);
+  }
+  return {
+    ok: reasons.length === 0,
+    changed_files: changedFiles,
+    changed_lines: changedLines,
+    prod_changed_lines: prodLines,
+    test_changed_lines: testLines,
+    reasons,
+  };
 }
 
 /** 调查阶段的 planned_files 是最小修改白名单；支持 P4 depot 路径以相同相对路径结尾。 */

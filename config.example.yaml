@@ -1,4 +1,4 @@
-# 注：web 管理台顶部的「⚙ 设置」可编辑 Pi 模型及 p4/tapd 配置，保存写入同目录 overrides.yaml
+# 注：web 管理台顶部的「⚙ 设置」可编辑 OMP 模型及 p4/tapd 配置，保存写入同目录 overrides.yaml
 # （启动时合并、优先级最高），不必改本文件。本文件保留 workspaces / 优先级等复杂结构。
 
 # 修复流程参数
@@ -7,13 +7,16 @@ max_attempts: 2                # 单个 bug 自动重试次数：失败后自动
                                # 重试耗尽才标记 failed 并回写 Tapd 失败评论。设为 1 = 不自动重试
 agent_timeout_s: 1800          # 每个编码 Agent 调用的超时（秒）；超时后停止自动重试并转 needs_info
 
-# Pi 直接连接网关，填写地址、API Key 和模型名称即可。
-# 网关需支持 Anthropic Messages 协议；默认使用 Authorization: Bearer。
-pi:
+# OMP 直接连接网关，填写地址、API Key 和模型名称即可。
+# 默认使用 Anthropic Messages 协议（auth: apiKey，Authorization: Bearer），也可通过 api 指定其它协议。
+omp:
+  enable_lsp: true               # 启用 OMP 原生共享 LSP（TS 类型级跳转与引用；false 传 --no-lsp）
+  investigation_subagents: true  # 只读调查阶段允许派发只读 scout 子代理并行核实多个候选假设
   provider:
     base_url: "https://gateway.example.com"
-    api_key: ""                  # 填写网关 API Key；省略时读取 PI_API_KEY 环境变量
+    api_key: ""                  # 填写网关 API Key；省略时读取 OMP_API_KEY（兼容 PI_API_KEY）环境变量
     model_id: "your-model"       # 填写网关支持的模型名称
+    # api: "anthropic-messages"  # 可选，默认 anthropic-messages（也支持 openai-completions）
     # context_window: 200000     # 可选，按实际模型能力配置
     # max_tokens: 32000          # 可选，最大 131072
   # skill_dirs: [".agents/skills"]  # 默认自动加载仓库中的共享 skill 目录
@@ -141,7 +144,8 @@ mcp_servers:
 quality:
   require_verification: true        # 无验证命令时只能生成 candidate，不能标记 verified
   max_changed_files: 8
-  max_diff_lines: 500
+  max_diff_lines: 500               # 业务源码 diff 行数上限
+  max_test_diff_lines: 1200         # 测试文件（InGameUnitTest / *.test.ts 等）独立 diff 行数上限
   admission:
     min_score: 55
     require_reproduction_signal: true
@@ -164,24 +168,24 @@ review:
 #   coordinator    调查前计划建议 + 交付前最终汇总           phase: coordinator_plan | coordinator_summary
 #                  （只读无工具，只产出文字，不参与任何决策；失败降级，人工取消向上传播）
 # 别名：investigator / implementer / reviewer 自动归一到规范角色名。
-# 只在编排器侧生效；每次 Pi 调用仍是独立上下文，两层编排（Orchestrator -> Pi 子进程）无递归。
+# 只在编排器侧生效；每次 OMP 调用仍是独立上下文，两层编排（Orchestrator -> OMP 子进程）无递归。
 agents:
   roles:
     # investigation —— 只读调查（补充核查、范围复核复用同一角色）
     #   职责：定位根因与证据、给出最小修改范围与 planned_files，不写代码。
-    #   权限/工具：sandbox 只读，工具白名单 read / grep / find / ls；可挂只读 MCP（诊断页、资源查询）。
+    #   权限/工具：sandbox 只读，工具白名单 read / grep / find；可挂只读 MCP（诊断页、资源查询）。
     #   典型调用点：主调查（audit phase = investigation）、超时或缺证据时的补充核查、实施前的范围复核。
-    #   model 留空：沿用 pi.provider 的模型；填裸模型名会自动补 provider 前缀（下同）。
+    #   model 留空：沿用 omp.provider 的模型；填裸模型名会自动补 provider 前缀（下同）。
     #   timeout_s：该角色各调用点的单次时限（秒）；注释掉不写 = 沿用 agent_timeout_s 与原有阶段预算。
     investigation:
-      model: ""                    # 空 = 沿用 pi.provider 的模型；也可只写裸模型名（自动补 provider 前缀）
+      model: ""                    # 空 = 沿用 omp.provider 的模型；也可只写裸模型名（自动补 provider 前缀）
       # timeout_s: 1800            # 单次调用时限（秒）；不写则沿用 agent_timeout_s
 
     # implementation —— 首轮实施写入
     #   职责：按调查计划的 planned_files 做最小修复并跑最小相关验证，不重新全量调查。
     #   权限/工具：sandbox workspace-write（必须真实落笔）；project 文件由编排器预打开，新建文件由编排器 p4 add。
     #   典型调用点：编码阶段首次调用（audit phase = implementation）。
-    #   model 留空：沿用 pi.provider 的模型。
+    #   model 留空：沿用 omp.provider 的模型。
     #   timeout_s：首轮实施的单次时限；不写 = 沿用 agent_timeout_s。
     #              上面示例值 2400 只是"给大仓库留余量"的写法，会真实生效，请按需填写。
     implementation:
@@ -190,13 +194,13 @@ agents:
 
     # review —— 独立只读评审
     #   职责：核对真实 diff、验收证据与复用情况，给出 findings 与 approved；只读，不直接改代码。
-    #   权限/工具：sandbox 只读，工具白名单 read / grep / find / ls。
+    #   权限/工具：sandbox 只读，工具白名单 read / grep / find。
     #   典型调用点：候选产出后的评审与修正后的二次评审（audit phase = review）。
-    #   model：评审模型的唯一入口（旧的 review.model 已移除）；不配 = pi.provider 默认模型，
+    #   model：评审模型的唯一入口（旧的 review.model 已移除）；不配 = omp.provider 默认模型，
     #          需要 Reviewer 用独立模型时只在这里配。
     #   timeout_s：单次评审时限；不写 = 沿用 agent_timeout_s。
     review:
-      model: ""                    # 评审模型的唯一入口：不配 = pi.provider 默认模型；
+      model: ""                    # 评审模型的唯一入口：不配 = omp.provider 默认模型；
                                    # 也可只写裸模型名（自动补 provider 前缀）
       # timeout_s: 1200
 
@@ -205,7 +209,7 @@ agents:
     #   2) 预算恢复：编码达预算且无真实改动时做定向收尾，要求立即落笔；
     #   3) Reviewer 定向修正：评审被拒后按 findings 修正，以及该修正未落笔时的再次收尾。
     #   权限/工具：跟随被接管阶段——收尾类无工具，编码/修正类 workspace-write；P4/Git 仍由编排器执行。
-    #   model 留空：沿用 pi.provider 的模型。
+    #   model 留空：沿用 omp.provider 的模型。
     #   timeout_s：三类调用预算规则不同，因此这里故意不配置，以保留各自的派生预算：
     #              收尾类默认 = min(agent_timeout_s, max(180, agent_timeout_s/3))（1800 → 600），
     #              而 Reviewer 定向修正按 agent_timeout_s 起算（1800）；
@@ -219,7 +223,7 @@ agents:
     #            （它是新增调用点，会在既有调用序列里插入两次只读调用）；
     #            删掉/注释掉整条 = 调用序列与改造前逐字一致，不产生任何额外模型调用。
     #            注意：`coordinator: {}` 这种没有任何有效字段的写法会按既有规则被丢弃，
-    #            要启用请至少写上 model:（留空 = 沿用 pi.provider 默认模型）。
+    #            要启用请至少写上 model:（留空 = 沿用 omp.provider 默认模型）。
     #   职责：只在两处被调用——① 主调查之前给出「调查计划建议」；② 最终交付之前把已确定的事实
     #         整理成一段交付说明。两者都只是附加文字，不推进阶段、不决定文件白名单、不做 P4/Git。
     #   权限/工具：sandbox 只读且 tools 置空（tools: []），不挂任何 MCP，也拿不到仓库内容。
@@ -228,7 +232,7 @@ agents:
     #             唯一例外是人工取消：原样向上传播，整单终止并回到待处理队列。
     #   交付边界：汇总以「协调者补充说明（未参与任何决策，不覆盖上述测试/文件/评审事实）」的附加
     #             段落追加在交付描述末尾；result.summary、改动清单、验证结论、交付分类都不会被改写。
-    #   model 留空：沿用 pi.provider 的模型。
+    #   model 留空：沿用 omp.provider 的模型。
     #   timeout_s：只收紧不放宽——计划调用取 min(它, 120s)、汇总调用取 min(它, 90s)；
     #              不写则直接用这两个派生上限（协调者只是建议，不值得占用正式阶段的预算）。
     coordinator:

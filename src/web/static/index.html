@@ -256,7 +256,7 @@
   </div>
   <button id="btnStatsToggle" class="stats-toggle" type="button" title="展开/收起折叠的统计指标（数值实时更新）" aria-label="统计指标" aria-controls="headerStats" aria-expanded="false"><span class="ic" aria-hidden="true">📊</span><span class="tx">统计</span></button>
   <div class="actions">
-    <button id="btnSettings" class="ghost" type="button" title="设置：Pi 模型 / Perforce / Tapd 连接" aria-label="设置"><span class="ic" aria-hidden="true">⚙</span><span class="tx">设置</span></button>
+    <button id="btnSettings" class="ghost" type="button" title="设置：OMP 模型 / Perforce / Tapd 连接" aria-label="设置"><span class="ic" aria-hidden="true">⚙</span><span class="tx">设置</span></button>
     <button id="btnStart" data-act="start" type="button" title="开启自动处理" aria-label="开启"><span class="ic" aria-hidden="true">▶</span><span class="tx">开启</span></button>
     <button id="btnPause" data-act="pause" class="ghost" type="button" title="暂停自动处理" aria-label="暂停"><span class="ic" aria-hidden="true">⏸</span><span class="tx">暂停</span></button>
     <button id="btnResume" data-act="resume" class="ghost" type="button" title="恢复自动处理" aria-label="恢复"><span class="ic" aria-hidden="true">⏯</span><span class="tx">恢复</span></button>
@@ -320,21 +320,21 @@
     </div>
     <div class="modal-body">
       <div class="section">
-        <h4>Pi 模型连接</h4>
+        <h4>OMP 模型连接</h4>
         <div class="settings-grid">
           <div class="field">
             <label>模型名称</label>
-            <input id="sPiModel" type="text" placeholder="网关支持的模型名称">
+            <input id="sOmpModel" type="text" placeholder="网关支持的模型名称">
           </div>
           <div class="field full">
             <label>网关地址 base_url</label>
-            <input id="sPiUrl" type="text" placeholder="https://gateway.example.com">
+            <input id="sOmpUrl" type="text" placeholder="https://gateway.example.com">
           </div>
           <div class="field">
             <label>API Key（留空保持不变）</label>
-            <input id="sPiKey" type="password">
+            <input id="sOmpKey" type="password">
           </div>
-          <div class="settings-note">默认回退模型（pi.provider：未配 agents.roles.&lt;role&gt;.model 的角色会回落到它，<b>不代表任何一次调用真的用过它</b>）: <span id="sEffectiveModel" class="mono">-</span></div>
+          <div class="settings-note">默认回退模型（omp.provider：未配 agents.roles.&lt;role&gt;.model 的角色会回落到它，<b>不代表任何一次调用真的用过它</b>）: <span id="sEffectiveModel" class="mono">-</span></div>
           <div class="settings-note" id="sRoleModels">角色模型（agents.roles）: -</div>
         </div>
       </div>
@@ -658,13 +658,13 @@ function actualModelsHTML(job) {
   const actual = Array.isArray(job.actual_models) ? job.actual_models : [];
   if (actual.length) {
     return actual.map(u => `<div class="mono">${escapeHtml(String(u.role || '(未标注角色)'))}`
-      + ` → ${escapeHtml(String(u.model || '(pi 默认)'))}`
+      + ` → ${escapeHtml(String(u.model || '(omp 默认)'))}`
       + `${Number(u.calls) > 1 ? ` ×${Number(u.calls)}` : ''}</div>`).join('');
   }
   return '<span class="muted">未记录（本次审计没有 agent_input 事件）</span>';
 }
 
-/** 「默认回退模型」单元格：pi.provider 的模型——没配 agents.roles.&lt;role&gt;.model 的角色会回落到它。
+/** 「默认回退模型」单元格：omp.provider 的模型——没配 agents.roles.&lt;role&gt;.model 的角色会回落到它。
  *  它只说明配置口径，不代表任何一次调用真的用过它。 */
 function defaultModelHTML(job) {
   const value = job.default_model || job.model;
@@ -1033,10 +1033,10 @@ function connectSSE() {
 function setVal(id, v) { $(id).value = v ?? ''; }
 
 /** 设置页的两条模型口径说明：默认回退模型 + 每个角色实际会用的模型（后端已解析成最终生效值）。
- *  角色摘要来自 /api/settings 的 pi.agent_roles（复用审计快照的同源函数），只含角色/模型/时限，无密钥。 */
-function renderSettingsModels(pi) {
-  const info = pi || {};
-  $('sEffectiveModel').textContent = info.default_model || info.effective_model || '(pi 默认模型)';
+ *  角色摘要来自 /api/settings 的 omp.agent_roles（复用审计快照的同源函数），只含角色/模型/时限，无密钥。 */
+function renderSettingsModels(omp) {
+  const info = omp || {};
+  $('sEffectiveModel').textContent = info.default_model || info.effective_model || '(omp 默认模型)';
   const rows = Array.isArray(info.agent_roles) ? info.agent_roles : [];
   $('sRoleModels').innerHTML = '角色模型（agents.roles）: ' + (rows.length
     ? rows.map(r => {
@@ -1053,10 +1053,10 @@ function renderSettingsModels(pi) {
 async function openSettings() {
   const s = await api('/api/settings');
   if (!s) return;
-  const p = s.pi?.provider || {};
-  setVal('sPiModel', p.model_id);
-  setVal('sPiUrl', p.base_url);
-  setVal('sPiKey', '');
+  const p = s.omp?.provider || {};
+  setVal('sOmpModel', p.model_id);
+  setVal('sOmpUrl', p.base_url);
+  setVal('sOmpKey', '');
   setVal('sP4Port', s.p4?.port);
   setVal('sP4Client', s.p4?.client);
   setVal('sP4User', s.p4?.user);
@@ -1065,8 +1065,8 @@ async function openSettings() {
   setVal('sTapdApiUser', s.tapd?.api_user);
   setVal('sTapdToken', '');
   setVal('sTapdApiPw', '');
-  renderSettingsModels(s.pi);
-  $('sPiKey').placeholder = p.has_api_key ? '已设置，留空保持不变' : '（未设置）';
+  renderSettingsModels(s.omp);
+  $('sOmpKey').placeholder = p.has_api_key ? '已设置，留空保持不变' : '（未设置）';
   $('sP4Password').placeholder = s.p4?.password_set ? '已设置，留空保持不变' : '（未设置）';
   $('sTapdToken').placeholder = s.tapd?.access_token_set ? '已设置，留空保持不变' : '（未设置）';
   $('sTapdApiPw').placeholder = s.tapd?.api_password_set ? '已设置，留空保持不变' : '（未设置）';
@@ -1079,10 +1079,10 @@ function closeSettings() { $('settingsModal').style.display = 'none'; }
 
 async function saveSettings() {
   const body = {
-    pi: { provider: {
-      base_url: $('sPiUrl').value,
-      api_key: $('sPiKey').value,
-      model_id: $('sPiModel').value,
+    omp: { provider: {
+      base_url: $('sOmpUrl').value,
+      api_key: $('sOmpKey').value,
+      model_id: $('sOmpModel').value,
     } },
     p4: {
       port: $('sP4Port').value, client: $('sP4Client').value,
@@ -1099,7 +1099,7 @@ async function saveSettings() {
   if (s) {
     $('settingsMsg').textContent = '✓ 已保存，对后续 bug 生效';
     $('settingsMsg').className = '';
-    renderSettingsModels(s.pi);
+    renderSettingsModels(s.omp);
     refresh();
   } else {
     $('settingsMsg').textContent = '✗ 保存失败（见控制台）';
