@@ -5,13 +5,15 @@ import path from "node:path";
 import { describe, expect, it } from "vitest";
 
 import { loadConfig, validateConfig } from "../src/config.js";
-import type { Bug } from "../src/models.js";
+import { bugFromDict, stripHtml, type Bug } from "../src/models.js";
 import {
   assessFixability,
   buildBugContext,
   formatBugContext,
+  isBotComment,
   type AdmissionPolicy,
 } from "../src/quality.js";
+import mediaUrlExtension from "../src/ompExtensions/mediaUrl.js";
 import {
   buildImplementationPrompt,
   buildInvestigationPrompt,
@@ -139,6 +141,51 @@ describe("BugContextBuilder", () => {
     expect(text).toContain("预期结果: （缺失）");
     expect(text).toContain("实际结果: （缺失）");
   });
+
+  it("stripHtml 保留富文本超链接 URL 与换行，使 CrashSight/Sentry/在线表链接能进入 diagnostic_links", () => {
+    const rawHtml = [
+      "<p>问题链接：<a href=\"https://crashsight.qq.com/crash-reporting/errors/abc/123?pid=10&amp;tab=stack\">CrashSight f1434a</a>，",
+      "<a href=\"https://sentry.example.com/issues/123764/\">sentry 123764</a> ",
+      "<a href=\"https://docs.qq.com/sheet/DXYZ123?tab=0001\">点此跳转到表格对应行</a></p>",
+      "<p>附件图：<a href=\"https://file.tapd.cn/attachments/tmp_download/x.png\">截图</a></p>",
+    ].join("");
+    const bug = bugFromDict({ id: "1152729922001307088", title: "测试异常", description: rawHtml }, "52729922");
+    const context = buildBugContext(bug);
+
+    expect(stripHtml(rawHtml)).toContain("CrashSight f1434a (https://crashsight.qq.com/crash-reporting/errors/abc/123?pid=10&tab=stack)");
+    expect(context.diagnostic_links).toEqual([
+      "https://crashsight.qq.com/crash-reporting/errors/abc/123?pid=10&tab=stack",
+      "https://sentry.example.com/issues/123764/",
+      "https://docs.qq.com/sheet/DXYZ123?tab=0001",
+    ]);
+  });
+
+  it("自动过滤 jenkins.nami、TapdBugFixAgent 等机器人评论，同时保留真实人工评论与其中链接", () => {
+    expect(isBotComment("jenkins.nami", "构建完成 #1234")).toBe(true);
+    expect(isBotComment("TapdBugFixAgent", "自动修复摘要")).toBe(true);
+    // 用个人令牌回写时 author 可能是人工账号，但正文含 [TapdBugFixAgent] 仍须过滤
+    expect(isBotComment("yangfan", "[TapdBugFixAgent] 自动修复完成，待人工 review。")).toBe(true);
+    expect(isBotComment("custom-notify", "自动通知", ["custom-notify"])).toBe(true);
+    expect(isBotComment("yangfan", "策划确认：只在 ESC 入口触发")).toBe(false);
+
+    const bug = makeBug({
+      raw: {
+        comments: [
+          { author: "jenkins.nami", description: "<p>Jenkins Build #999 已打包</p>" },
+          { author: "yangfan", description: "[TapdBugFixAgent] 自动修复失败（已尝试 1 次）" },
+          { author: "ci_bot", description: "流水线校验通过" },
+          { author: "custom-robot-x", description: "同步消息" },
+          { author: "QA_Alice", description: '<p>补充复现：<a href="https://docs.qq.com/doc/DABC">策划口径文档</a></p>' },
+        ],
+      },
+    });
+
+    const context = buildBugContext(bug, { ignoredCommentAuthors: ["custom-robot-x"] });
+    expect(context.comments).toEqual([
+      "QA_Alice: 补充复现：策划口径文档 (https://docs.qq.com/doc/DABC)",
+    ]);
+    expect(context.diagnostic_links).toContain("https://docs.qq.com/doc/DABC");
+  });
 });
 
 describe("TAPD 多媒体输入", () => {
@@ -187,6 +234,95 @@ describe("TAPD 多媒体输入", () => {
       { type: "input_image", image_url: "https://tapd.example/a.png" },
       { type: "video_url", video_url: { url: "https://tapd.example/a.mp4" } },
     ]);
+  });
+
+  it("即使 prompt 纯文本包含 mediaLinksPrompt 的 URL，仍会注入多模态块且二次调用不重复", () => {
+    const media = [{
+      kind: "image" as const,
+      url: "https://file.tapd.cn/attachments/tmp_download/a.png",
+      mimeType: "image/png",
+      base64Data: "iVBORw0KGgo=",
+    }];
+    const promptText = `分析 Bug\n\n${mediaLinksPrompt(media)}`;
+    const payload = { messages: [{ role: "user", content: promptText }] };
+
+    const once = injectMediaIntoProviderPayload(payload, media, "anthropic-messages") as {
+      messages: Array<{ content: unknown[] }>;
+    };
+    expect(once.messages[0].content).toEqual([
+      { type: "text", text: promptText },
+      { type: "image", source: { type: "base64", media_type: "image/png", data: "iVBORw0KGgo=" } },
+    ]);
+
+    const twice = injectMediaIntoProviderPayload(once, media, "anthropic-messages") as {
+      messages: Array<{ content: unknown[] }>;
+    };
+    expect(twice.messages[0].content).toHaveLength(2);
+  });
+
+  it("extractTapdMediaReferences 提取评论图片与 preview_attachments ID，并忽略机器人评论与登录态视频封面", () => {
+    const bug = makeBug({
+      raw: {
+        description: [
+          '<video src="https://file.tapd.cn/52729922/attachments/preview_attachments/1152729922001090675/bug_description" poster="https://www.tapd.cn/52729922/attachments/preview_video_poster/1152729922001090675"></video>',
+        ].join(""),
+        comments: [
+          { author: "jenkins.nami", description: '<img src="/tfl/captures/bot.png">' },
+          { author: "QA", description: '<img src="/tfl/captures/from_comment.png">' },
+        ],
+      },
+    });
+
+    expect(extractTapdMediaReferences(bug)).toEqual([
+      {
+        kind: "video",
+        url: "https://file.tapd.cn/52729922/attachments/preview_attachments/1152729922001090675/bug_description",
+        attachmentId: "1152729922001090675",
+      },
+      {
+        kind: "image",
+        url: "/tfl/captures/from_comment.png",
+        attachmentId: undefined,
+      },
+    ]);
+  });
+
+  it("mediaUrl 扩展从 manifest 文件加载本地图片 base64，并在 subagent (scout) 中跳过注入", () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "media-ext-test-"));
+    const prevFile = process.env.TAPD_BUGFIX_MEDIA_FILE;
+    try {
+      const imgPath = path.join(tmpDir, "shot.png");
+      const pngBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x01]);
+      fs.writeFileSync(imgPath, pngBytes);
+      const manifestPath = path.join(tmpDir, "media.json");
+      fs.writeFileSync(manifestPath, JSON.stringify([
+        { kind: "image", url: "https://file.tapd.cn/shot.png", localPath: imgPath, mimeType: "image/png" },
+      ]));
+      process.env.TAPD_BUGFIX_MEDIA_FILE = manifestPath;
+
+      let handler: ((event: { payload: unknown }, ctx: { model?: { api?: string }; agent?: { kind?: string } }) => unknown) | undefined;
+      mediaUrlExtension({
+        on(_event, fn) { handler = fn; },
+      });
+      expect(handler).toBeDefined();
+
+      const payload = { messages: [{ role: "user", content: "检查截图" }] };
+      // scout 子代理必须跳过，防止上游报 invalid image input
+      expect(handler!({ payload }, { model: { api: "anthropic-messages" }, agent: { kind: "sub" } })).toBeUndefined();
+      // 主代理注入 base64 图片块
+      const mainInjected = handler!(
+        { payload },
+        { model: { api: "anthropic-messages" }, agent: { kind: "main" } },
+      ) as { messages: Array<{ content: unknown[] }> };
+      expect(mainInjected.messages[0].content[1]).toEqual({
+        type: "image",
+        source: { type: "base64", media_type: "image/png", data: pngBytes.toString("base64") },
+      });
+    } finally {
+      if (prevFile === undefined) delete process.env.TAPD_BUGFIX_MEDIA_FILE;
+      else process.env.TAPD_BUGFIX_MEDIA_FILE = prevFile;
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
   });
 
   it("多模态不支持时仍可退回普通 URL 文本", () => {

@@ -494,13 +494,17 @@ export function loadConfig(configPath?: string, envFile?: string, settingsPath =
   tapd.api_user = process.env.TAPD_API_USER ?? tapd.api_user ?? "";
   tapd.api_password = process.env.TAPD_API_PASSWORD ?? tapd.api_password ?? "";
   tapd.access_token = process.env.TAPD_ACCESS_TOKEN ?? tapd.access_token ?? "";
+  if (Array.isArray(tapd.ignored_comment_authors)) {
+    tapd.ignored_comment_authors = tapd.ignored_comment_authors.map((v) => String(v ?? "").trim()).filter(Boolean);
+  } else if (tapd.ignored_comment_authors !== undefined) {
+    tapd.ignored_comment_authors = [];
+  }
   const mcp = { ...((tapd.mcp ?? {}) as Record<string, unknown>) };
   if (!mcp.transport) mcp.transport = process.env.MCP_TRANSPORT ?? "streamable-http";
   if (!mcp.url) mcp.url = process.env.MCP_URL ?? "";
   if (!mcp.token) mcp.token = process.env.MCP_TOKEN ?? "";
   if (!mcp.access_token) mcp.access_token = tapd.access_token;
   tapd.mcp = mcp;
-
   cfg.p4.port = process.env.P4PORT ?? cfg.p4.port ?? "";
   cfg.p4.client = process.env.P4CLIENT ?? cfg.p4.client ?? "";
   cfg.p4.user = process.env.P4USER ?? cfg.p4.user ?? "";

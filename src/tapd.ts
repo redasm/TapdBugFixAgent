@@ -19,11 +19,28 @@ const TIMEOUT_MS = 30000;
 
 export class TapdError extends Error {}
 
+export interface TapdAttachmentItem {
+  id?: string;
+  name: string;
+  mime?: string;
+  url: string;
+  size?: number;
+  owner?: string;
+  created?: string;
+  local_path?: string;
+}
+
 export interface TapdBackend {
   listBugs(currentOwner?: string): Promise<Bug[]>;
   getBug(bugId: string): Promise<Bug>;
   updateBug(bugId: string, fields: Record<string, unknown>): Promise<unknown>;
   addComment(bugId: string, content: string): Promise<unknown>;
+  getComments?(bugId: string, options?: { signal?: AbortSignal }): Promise<Record<string, unknown>[]>;
+  getAttachments?(bugId: string, options?: { signal?: AbortSignal }): Promise<TapdAttachmentItem[]>;
+  resolveAttachmentDownloadUrl?(
+    attachment: Pick<TapdAttachmentItem, "id" | "name" | "url">,
+    options?: { signal?: AbortSignal },
+  ): Promise<string | undefined>;
   resolveMediaInputs?(bug: Bug, options?: { signal?: AbortSignal }): Promise<AgentMediaInput[]>;
   /** 释放底层连接（MCP 后端会结束 stdio 子进程）；REST 后端无需实现。 */
   close?(): Promise<void>;
@@ -142,6 +159,87 @@ export class TapdClient implements TapdBackend {
       entry_id: bugId,
       content,
     });
+  }
+
+  async getComments(bugId: string): Promise<Record<string, unknown>[]> {
+    if (!this.apiUser) return [];
+    const payload = await this.request("GET", "/comments", {
+      workspace_id: this.workspaceId,
+      entry_type: "bug",
+      entry_id: bugId,
+      limit: PAGE_SIZE,
+      page: 1,
+    });
+    const items = Array.isArray(payload.data) ? payload.data : [];
+    return items
+      .map((item) => {
+        if (!item || typeof item !== "object") return null;
+        const raw = item as Record<string, unknown>;
+        const nested = raw.Comment && typeof raw.Comment === "object"
+          ? (raw.Comment as Record<string, unknown>)
+          : raw;
+        return nested;
+      })
+      .filter((item): item is Record<string, unknown> => Boolean(item));
+  }
+
+  async getAttachments(bugId: string): Promise<TapdAttachmentItem[]> {
+    if (!this.apiUser) return [];
+    const payload = await this.request("GET", "/attachments", {
+      workspace_id: this.workspaceId,
+      entry_id: bugId,
+      limit: PAGE_SIZE,
+      page: 1,
+    });
+    const items = Array.isArray(payload.data) ? payload.data : [];
+    const out: TapdAttachmentItem[] = [];
+    for (const item of items) {
+      if (!item || typeof item !== "object") continue;
+      const raw = item as Record<string, unknown>;
+      const data = (raw.Attachment && typeof raw.Attachment === "object"
+        ? raw.Attachment
+        : raw) as Record<string, unknown>;
+      const entryId = String(data.entry_id ?? data.entity_id ?? "").trim();
+      if (entryId && entryId !== bugId) continue;
+      const name = String(data.filename ?? data.file_name ?? data.name ?? "").trim();
+      const url = String(data.download_url ?? data.url ?? data.path ?? "").trim();
+      const id = String(data.id ?? data.attachment_id ?? data.file_id ?? "").trim() || undefined;
+      if (!name && !url && !id) continue;
+      out.push({
+        id,
+        name: name || id || "attachment",
+        mime: String(data.mime_type ?? data.content_type ?? "").trim() || undefined,
+        url,
+        owner: String(data.owner ?? "").trim() || undefined,
+        created: String(data.created ?? "").trim() || undefined,
+      });
+    }
+    return out;
+  }
+
+  async resolveAttachmentDownloadUrl(
+    attachment: Pick<TapdAttachmentItem, "id" | "name" | "url">,
+  ): Promise<string | undefined> {
+    if (attachment.id && this.apiUser) {
+      for (const endpoint of ["/attachments/down", "/attachments/documents_down"]) {
+        try {
+          const payload = await this.request("GET", endpoint, {
+            workspace_id: this.workspaceId,
+            id: attachment.id,
+            ...(attachment.name ? { filename: attachment.name } : {}),
+          });
+          const data = (payload.data ?? {}) as Record<string, unknown>;
+          const nested = (data.Attachment && typeof data.Attachment === "object"
+            ? data.Attachment
+            : data) as Record<string, unknown>;
+          const url = String(nested.download_url ?? nested.url ?? "").trim();
+          if (/^https?:\/\//i.test(url)) return url;
+        } catch {
+          // 尝试下一个端点
+        }
+      }
+    }
+    return attachment.url && /^https?:\/\//i.test(attachment.url) ? attachment.url : undefined;
   }
 
   async resolveMediaInputs(bug: Bug): Promise<AgentMediaInput[]> {

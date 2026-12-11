@@ -1028,6 +1028,16 @@ export class OmpAgent {
         args.push("--extension", extension);
       }
     }
+    // 通过临时文件传递多媒体清单（含本地路径/base64），避免 Windows 32KB 环境变量上限。
+    let mediaManifestFile: string | undefined;
+    if (media.length && !noTools) {
+      mediaManifestFile = path.join(ensureTmpDir(), "media.json");
+      // 本地文件已落盘时由扩展按需读取，清单文件保持精简；无本地文件但带 base64Data 时完整写入。
+      const manifest = media.map((item) =>
+        item.localPath ? { ...item, base64Data: undefined } : item,
+      );
+      fs.writeFileSync(mediaManifestFile, JSON.stringify(manifest), "utf-8");
+    }
 
     // 角色可见性单独一行：未指定角色时不产生任何额外输出，原有进度行保持逐字不变。
     // 只写角色名与用途，不落 prompt 明文。
@@ -1056,8 +1066,8 @@ export class OmpAgent {
           ...(mcpServers.length && !noTools
             ? { TAPD_BUGFIX_MCP_SERVERS: JSON.stringify(mcpServers) }
             : {}),
-          ...(media.length && !noTools
-            ? { TAPD_BUGFIX_MEDIA_INPUTS: JSON.stringify(media) }
+          ...(mediaManifestFile
+            ? { TAPD_BUGFIX_MEDIA_FILE: mediaManifestFile }
             : {}),
         },
         shell: isWin, // Windows: 兼容 omp.exe 与测试用 omp.cmd shim
@@ -1293,7 +1303,13 @@ export class OmpAgent {
       return this.run({ ...opts, resumeSessionId: undefined });
     }
     if (!completed.ok && media.length && isMediaCapabilityError(completed.log)) {
-      say("OMP: 当前接口拒绝或无法抓取多媒体 URL，自动降级为普通链接重试（下一次调用使用新的关联 ID）");
+      const imagesOnly = media.filter((item) => item.kind === "image");
+      const hadVideos = media.some((item) => item.kind === "video");
+      if (hadVideos && imagesOnly.length) {
+        say("OMP: 当前接口拒绝视频多模态块，保留图片重试（下一次调用使用新的关联 ID）");
+        return this.run({ ...opts, media: imagesOnly, prompt: opts.prompt });
+      }
+      say("OMP: 当前接口拒绝或无法抓取多媒体输入，自动降级为普通链接重试（下一次调用使用新的关联 ID）");
       return this.run({ ...opts, media: undefined, prompt: effectivePrompt });
     }
     if (!completed.ok && completed.log.includes("OMP provider error:")) {

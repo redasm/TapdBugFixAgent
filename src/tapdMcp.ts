@@ -19,8 +19,9 @@ import { ErrorCode, McpError } from "@modelcontextprotocol/sdk/types.js";
 import type { Tool } from "@modelcontextprotocol/sdk/types.js";
 import { bugFromDict } from "./models.js";
 import type { Bug } from "./models.js";
-import { TapdError } from "./tapd.js";
+import { TapdError, type TapdAttachmentItem } from "./tapd.js";
 import {
+  extractTapdAttachmentIdFromUrl,
   extractTapdMediaReferences,
   type AgentMediaInput,
   type TapdMediaReference,
@@ -39,8 +40,11 @@ const _DEFAULT_TOOL_MAP: Record<string, string> = {
   get_bug: "tapd_get_bugs", // 传 id 取单个
   update_bug: "tapd_update_bug",
   add_comment: "tapd_create_comment", // 注意内容参数是 description
+  get_comments: "tapd_get_comments",
   get_attachments: "tapd_get_attachments",
+  mini_get_attachments: "tapd_mini_get_attachments",
   get_attachment_download_url: "tapd_get_attachment_download_url",
+  mini_get_attachment_download_url: "tapd_mini_get_attachment_download_url",
   get_image_url: "tapd_get_image_url",
 };
 
@@ -52,10 +56,9 @@ const _OP_VERBS: Record<string, string[]> = {
 };
 
 const _TOOL_MAP_KEYS = [
-  "list_bugs", "get_bug", "update_bug", "add_comment",
+  "list_bugs", "get_bug", "update_bug", "add_comment", "get_comments",
   "get_attachments", "get_attachment_download_url", "get_image_url",
 ] as const;
-
 function firstHttpUrl(value: unknown): string | undefined {
   if (typeof value === "string") {
     return /https?:\/\/[^\s<>"']+/i.exec(value)?.[0]?.replace(/[),.;，。；]+$/g, "");
@@ -74,18 +77,45 @@ function firstHttpUrl(value: unknown): string | undefined {
   return undefined;
 }
 
-function attachmentReferences(value: unknown): TapdMediaReference[] {
+function unwrapRow(item: unknown): Record<string, unknown> | undefined {
+  if (!item || typeof item !== "object" || Array.isArray(item)) return undefined;
+  const raw = item as Record<string, unknown>;
+  const nested = Object.values(raw).find((value) => value && typeof value === "object" && !Array.isArray(value));
+  return (nested && !("id" in raw) ? nested : raw) as Record<string, unknown>;
+}
+
+function parseAttachmentItems(value: unknown, expectedEntryId?: string): TapdAttachmentItem[] {
   const rows = extractList(value) ?? (Array.isArray(value) ? value : []);
-  const refs: TapdMediaReference[] = [];
+  const out: TapdAttachmentItem[] = [];
   for (const item of rows) {
-    if (!item || typeof item !== "object") continue;
-    const raw = item as Record<string, unknown>;
-    const nested = Object.values(raw).find((value) => value && typeof value === "object" && !Array.isArray(value));
-    const data = (nested && !("id" in raw) ? nested : raw) as Record<string, unknown>;
+    const data = unwrapRow(item);
+    if (!data) continue;
+    // 防御性校验：若服务端忽略筛选参数返回了其他单据的附件，按 entry_id 严格过滤，绝不跨单混入。
+    const entryId = String(data.entry_id ?? data.entity_id ?? "").trim();
+    if (expectedEntryId && entryId && entryId !== expectedEntryId) continue;
     const name = String(data.filename ?? data.file_name ?? data.name ?? "").trim();
-    const mime = String(data.mime_type ?? data.content_type ?? "").trim();
-    const source = String(data.download_url ?? data.url ?? data.path ?? "").trim();
-    const probe = `${name} ${source} ${mime}`;
+    const mime = String(data.mime_type ?? data.content_type ?? "").trim() || undefined;
+    const url = String(data.download_url ?? data.url ?? data.path ?? "").trim();
+    const id = String(data.id ?? data.attachment_id ?? data.file_id ?? "").trim() || undefined;
+    if (!name && !url && !id) continue;
+    const sizeRaw = Number(data.size ?? data.file_size ?? data.filesize);
+    out.push({
+      id,
+      name: name || id || "attachment",
+      mime,
+      url,
+      size: Number.isFinite(sizeRaw) && sizeRaw > 0 ? sizeRaw : undefined,
+      owner: String(data.owner ?? "").trim() || undefined,
+      created: String(data.created ?? "").trim() || undefined,
+    });
+  }
+  return out;
+}
+
+function attachmentItemsToMediaReferences(items: TapdAttachmentItem[]): TapdMediaReference[] {
+  const refs: TapdMediaReference[] = [];
+  for (const item of items) {
+    const probe = `${item.name} ${item.url} ${item.mime ?? ""}`;
     const kind = /(?:^|\s)image\//i.test(probe) || /\.(?:avif|bmp|gif|jpe?g|png|svg|webp)(?:$|[?#\s])/i.test(probe)
       ? "image"
       : /(?:^|\s)video\//i.test(probe) || /\.(?:avi|m4v|mkv|mov|mp4|mpeg|mpg|webm)(?:$|[?#\s])/i.test(probe)
@@ -94,9 +124,9 @@ function attachmentReferences(value: unknown): TapdMediaReference[] {
     if (!kind) continue;
     refs.push({
       kind,
-      url: source,
-      name: name || undefined,
-      attachmentId: String(data.id ?? data.attachment_id ?? data.file_id ?? "").trim() || undefined,
+      url: item.url,
+      name: item.name || undefined,
+      attachmentId: item.id,
     });
   }
   return refs;
@@ -501,22 +531,86 @@ export class TapdMcpClient {
     return this.call(name, this.filterArgs(name, kwargs));
   }
 
+  async getComments(bugId: string, options: { signal?: AbortSignal } = {}): Promise<Record<string, unknown>[]> {
+    await this.connect();
+    const tool = this.tools[this.toolMap.get_comments] ? this.toolMap.get_comments : undefined;
+    if (!tool) return [];
+    const result = await this.call(tool, this.filterArgs(tool, {
+      workspace_id: this.workspaceId,
+      entry_id: bugId,
+      entry_type: "bug",
+      limit: 200,
+      page: 1,
+      order: "created asc",
+    }), MEDIA_TOOL_TIMEOUT_MS, options.signal);
+    if (result.isError) return [];
+    const rows = extractList(result.data ?? result.text) ?? (Array.isArray(result.data) ? result.data : []);
+    return rows
+      .map(unwrapRow)
+      .filter((row): row is Record<string, unknown> => Boolean(row));
+  }
+
+  async getAttachments(bugId: string, options: { signal?: AbortSignal } = {}): Promise<TapdAttachmentItem[]> {
+    await this.connect();
+    // 优先使用带 entry_id 参数的 tapd_mini_get_attachments（调用标准 /attachments 接口并真正按单号过滤）；
+    // @xihe-lab/tapd-mcp-server 的 tapd_get_attachments 传的是 entity_id，会被 TAPD 忽略导致返回全项目前 200 条。
+    const miniTool = this.tools[this.toolMap.mini_get_attachments] ? this.toolMap.mini_get_attachments : undefined;
+    const stdTool = this.tools[this.toolMap.get_attachments] ? this.toolMap.get_attachments : undefined;
+    const listTool = miniTool ?? stdTool;
+    if (!listTool) return [];
+    const result = await this.call(listTool, this.filterArgs(listTool, {
+      workspace_id: this.workspaceId,
+      entry_id: bugId,
+      entity_id: bugId,
+      entity_type: "bug",
+      limit: 200,
+      page: 1,
+    }), MEDIA_TOOL_TIMEOUT_MS, options.signal);
+    if (result.isError) return [];
+    return parseAttachmentItems(result.data ?? result.text, bugId);
+  }
+
+  async resolveAttachmentDownloadUrl(
+    attachment: Pick<TapdAttachmentItem, "id" | "name" | "url">,
+    options: { signal?: AbortSignal } = {},
+  ): Promise<string | undefined> {
+    await this.connect();
+    const attachmentId = attachment.id || (attachment.url ? extractTapdAttachmentIdFromUrl(attachment.url) : undefined);
+    // Bug 附件下载在 TAPD 走 /attachments/down（tapd_mini_get_attachment_download_url）；
+    // /attachments/documents_down（tapd_get_attachment_download_url）在普通项目常报 403，作为次选兜底。
+    const dlTools = [
+      this.toolMap.mini_get_attachment_download_url,
+      this.toolMap.get_attachment_download_url,
+    ].filter((name): name is string => Boolean(name && this.tools[name]));
+    if (attachmentId && dlTools.length) {
+      for (const tool of dlTools) {
+        try {
+          const result = await this.call(tool, this.filterArgs(tool, {
+            workspace_id: this.workspaceId,
+            id: attachmentId,
+            filename: attachment.name ?? "",
+          }), MEDIA_TOOL_TIMEOUT_MS, options.signal);
+          if (!result.isError) {
+            const resolved = firstHttpUrl(result.data) ?? firstHttpUrl(result.text);
+            if (resolved) return resolved;
+          }
+        } catch {
+          // 当前工具报错（如 403 documents_down）时尝试下一个下载工具
+        }
+      }
+    }
+    return attachment.url && /^https?:\/\//i.test(attachment.url) ? attachment.url : undefined;
+  }
   async resolveMediaInputs(bug: Bug, options: { signal?: AbortSignal } = {}): Promise<AgentMediaInput[]> {
     await this.connect();
     const refs = extractTapdMediaReferences(bug);
-    const listTool = this.tools[this.toolMap.get_attachments]
-      ? this.toolMap.get_attachments
-      : undefined;
-    if (listTool) {
+    // 若 bug.raw.attachments 已在 enrich 阶段拉取，extractTapdMediaReferences 已包含它们；
+    // 仅在缺失时再查一次 tapd_get_attachments，避免重复调用。
+    const hasRawAttachments = Array.isArray(bug.raw?.attachments) && (bug.raw.attachments as unknown[]).length > 0;
+    if (!hasRawAttachments) {
       try {
-        const result = await this.call(listTool, this.filterArgs(listTool, {
-          workspace_id: this.workspaceId,
-          entity_id: bug.id,
-          entity_type: "bug",
-          limit: 200,
-          page: 1,
-        }), MEDIA_TOOL_TIMEOUT_MS, options.signal);
-        if (!result.isError) refs.push(...attachmentReferences(result.data ?? result.text));
+        const items = await this.getAttachments(bug.id, options);
+        refs.push(...attachmentItemsToMediaReferences(items));
       } catch {
         // 附件列表权限或网络异常时，仍继续处理描述 HTML 中已有的媒体 URL。
       }
@@ -524,15 +618,18 @@ export class TapdMcpClient {
 
     const resolveOne = async (ref: TapdMediaReference): Promise<AgentMediaInput | undefined> => {
       let url = ref.url;
+      const attachmentId = ref.attachmentId || extractTapdAttachmentIdFromUrl(url);
       try {
-        if (ref.attachmentId && this.tools[this.toolMap.get_attachment_download_url]) {
-          const tool = this.toolMap.get_attachment_download_url;
-          const result = await this.call(tool, this.filterArgs(tool, {
-            workspace_id: this.workspaceId,
-            id: ref.attachmentId,
-            filename: ref.name ?? "",
-          }), MEDIA_TOOL_TIMEOUT_MS, options.signal);
-          if (!result.isError) url = firstHttpUrl(result.data) ?? firstHttpUrl(result.text) ?? url;
+        const hasDownloadTool = Boolean(
+          this.tools[this.toolMap.mini_get_attachment_download_url]
+          || this.tools[this.toolMap.get_attachment_download_url],
+        );
+        if (attachmentId && hasDownloadTool) {
+          const resolved = await this.resolveAttachmentDownloadUrl(
+            { id: attachmentId, name: ref.name ?? "", url },
+            options,
+          );
+          if (resolved) url = resolved;
         } else {
           let imagePath = "";
           try {

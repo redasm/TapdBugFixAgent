@@ -9,7 +9,7 @@ import { formatVerificationCommand } from "./verificationCommands.js";
 import { actualModelUses, evidenceHash, hasPatchEvidence, type RepairAttempt } from "./attemptAudit.js";
 import { sourceEvidence, runtimeEvidence } from "./sourceEvidence.js";
 import { scopeAmendment, validateAmendedScope, reviewScopeAmendment, reviewScopeAmendmentForWritten } from "./scopeAmendment.js";
-import { buildBugContext } from "./quality.js";
+import { buildBugContext, isBotComment } from "./quality.js";
 import { feedbackMemories, selectFeedbackMemories, formatFeedbackMemories } from "./feedbackMemory.js";
 import { prepareBehaviorChecks, verifyBehaviorChecks, type FrozenBehaviorCheck, type BehaviorVerification } from "./behaviorChecks.js";
 import { captureInvestigationProgress, compactInvestigationTrace, type InvestigationProgress } from "./investigationProgress.js";
@@ -17,7 +17,7 @@ import { captureInvestigationProgress, compactInvestigationTrace, type Investiga
 import type { AdditionalDirConfig, Config, RepoConfig, WorkspaceConfig } from "./config.js";
 import { priorityRank } from "./config.js";
 import type { AgentResult, Bug, RetryEvidenceEntry } from "./models.js";
-import { bugUrl, dumps, hasCodeChanges, hasManualAssets, loads, truncate } from "./models.js";
+import { bugUrl, dumps, hasCodeChanges, hasManualAssets, loads, stripHtml, truncate } from "./models.js";
 import type { OpenedFile } from "./p4.js";
 import {
   ensureP4IgnoreFile,
@@ -74,8 +74,9 @@ import {
   type ReviewResult,
 } from "./review.js";
 import { isVerificationLimitation } from "./repairContract.js";
-import { createTapdClient, type TapdBackend, TapdError } from "./tapd.js";
+import { createTapdClient, type TapdAttachmentItem, type TapdBackend, TapdError } from "./tapd.js";
 import type { AgentMediaInput } from "./media.js";
+import { materializeBugAttachmentsAndMedia } from "./bugAttachments.js";
 import {
   agentRoleEffectiveModel,
   agentRoleEnabled,
@@ -441,33 +442,181 @@ export class Worker {
    *  它表示「按当前配置这一次调用会用哪个模型」，不是「任务已经用过的模型」。 */
   private currentStageModel = "";
 
-  private async mediaInputsForBug(bug: Bug): Promise<AgentMediaInput[]> {
+  private ignoredCommentAuthors(): string[] {
+    const raw = (this.config.tapd as Record<string, unknown> | undefined)?.ignored_comment_authors;
+    if (!Array.isArray(raw)) return [];
+    return raw.map((v) => String(v ?? "").trim()).filter(Boolean);
+  }
+
+  /** 尝试开始前一次性补全 TAPD 评论（过滤机器人评论）、全量附件、日志下载摘要与本地缓存图片。 */
+  private async prepareBugEvidence(
+    inputBug: Bug,
+    ensureAttachmentDir: () => string,
+  ): Promise<{ bug: Bug; media: AgentMediaInput[]; attachmentDirUsed: boolean }> {
+    const bug: Bug = { ...inputBug, raw: { ...(inputBug.raw ?? {}) } };
     const started = Date.now();
-    this.store.addEvent("TAPD: 开始解析描述及附件中的图片/视频 URL", "debug", bug.id);
+    const ignoredAuthors = this.ignoredCommentAuthors();
+    const filterHumanComments = (rows: unknown[]): { kept: unknown[]; dropped: number } => {
+      const kept: unknown[] = [];
+      let dropped = 0;
+      for (const item of rows) {
+        if (!item || typeof item !== "object") {
+          const body = stripHtml(item);
+          if (!body || isBotComment("", body, ignoredAuthors)) {
+            dropped += 1;
+            continue;
+          }
+          kept.push(item);
+          continue;
+        }
+        const data = item as Record<string, unknown>;
+        const author = String(data.author ?? data.creator ?? data.user ?? data.name ?? "").trim();
+        const body = stripHtml(data.description ?? data.content ?? data.comment ?? data.text ?? "");
+        if (!body || isBotComment(author, body, ignoredAuthors)) {
+          dropped += 1;
+          continue;
+        }
+        kept.push(item);
+      }
+      return { kept, dropped };
+    };
+
+    let client: TapdBackend;
     try {
-      const client = this.tapd(this.workspaceOf(bug));
-      const signal = AbortSignal.timeout(45_000);
-      const media = client.resolveMediaInputs
-        ? await client.resolveMediaInputs(bug, { signal })
-        : [];
-      if (media.length) {
+      client = this.tapd(this.workspaceOf(bug));
+    } catch {
+      return { bug, media: [], attachmentDirUsed: false };
+    }
+
+    const signal = AbortSignal.timeout(60_000);
+    const hasExistingComments = Array.isArray(bug.raw.comments) || Array.isArray(bug.raw.comment_list);
+    const hasExistingAttachments = Array.isArray(bug.raw.attachments) || Array.isArray(bug.raw.attachment_list);
+
+    // 1) 并发拉取评论与全量附件列表（若尚未填充）
+    const [fetchedComments, fetchedAttachments] = await Promise.all([
+      !hasExistingComments && client.getComments
+        ? client.getComments(bug.id, { signal }).catch((err) => {
+            this.store.addEvent(`TAPD: 拉取评论失败（已跳过）: ${(err as Error).message}`, "warn", bug.id);
+            return [] as Record<string, unknown>[];
+          })
+        : Promise.resolve(undefined),
+      !hasExistingAttachments && client.getAttachments
+        ? client.getAttachments(bug.id, { signal }).catch((err) => {
+            this.store.addEvent(`TAPD: 拉取附件列表失败（已跳过）: ${(err as Error).message}`, "warn", bug.id);
+            return [] as TapdAttachmentItem[];
+          })
+        : Promise.resolve(undefined),
+    ]);
+
+    if (fetchedComments !== undefined) {
+      const { kept, dropped } = filterHumanComments(fetchedComments);
+      if (kept.length) bug.raw.comments = kept;
+      if (fetchedComments.length) {
         this.store.addEvent(
-          `TAPD: 已解析 ${media.filter((item) => item.kind === "image").length} 个图片 URL、${media.filter((item) => item.kind === "video").length} 个视频 URL，将作为多模态输入发送（耗时 ${Math.round((Date.now() - started) / 1000)}s）`,
+          `TAPD: 拉取评论 ${fetchedComments.length} 条（过滤机器人评论 ${dropped} 条，保留 ${kept.length} 条）`,
           "info",
           bug.id,
         );
-      } else {
-        this.store.addEvent(
-          `TAPD: 未发现可发送的图片/视频 URL，继续文本调查（耗时 ${Math.round((Date.now() - started) / 1000)}s）`,
-          "debug",
-          bug.id,
-        );
       }
-      return media;
-    } catch (error) {
-      this.store.addEvent(`TAPD: 多媒体 URL 解析失败，继续使用文本描述: ${(error as Error).message}`, "warn", bug.id);
-      return [];
+    } else if (hasExistingComments) {
+      const existing = (bug.raw.comments ?? bug.raw.comment_list) as unknown[];
+      const { kept } = filterHumanComments(existing);
+      bug.raw.comments = kept;
     }
+
+    const attachments: TapdAttachmentItem[] = fetchedAttachments !== undefined
+      ? fetchedAttachments.map((item) => ({ ...item }))
+      : Array.isArray(bug.raw.attachments ?? bug.raw.attachment_list)
+        ? ((bug.raw.attachments ?? bug.raw.attachment_list) as unknown[])
+            .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === "object"))
+            .map((data) => ({
+              id: String(data.id ?? data.attachment_id ?? data.file_id ?? "").trim() || undefined,
+              name: String(data.filename ?? data.file_name ?? data.name ?? data.attachment_name ?? "").trim() || "attachment",
+              mime: String(data.mime_type ?? data.content_type ?? data.mimetype ?? "").trim() || undefined,
+              url: String(data.download_url ?? data.url ?? data.path ?? "").trim(),
+            }))
+        : [];
+    if (fetchedAttachments !== undefined && attachments.length) {
+      bug.raw.attachments = attachments;
+    }
+
+    // 2) 解析图片/视频临时 URL
+    this.store.addEvent("TAPD: 开始解析描述、评论及附件中的日志与图片/视频", "debug", bug.id);
+    let resolvedMedia: AgentMediaInput[] = [];
+    if (client.resolveMediaInputs) {
+      try {
+        resolvedMedia = await client.resolveMediaInputs(bug, { signal });
+      } catch (error) {
+        this.store.addEvent(`TAPD: 多媒体 URL 解析失败，继续使用文本描述: ${(error as Error).message}`, "warn", bug.id);
+      }
+    }
+
+    // 3) 下载日志/文本/ZIP 附件与图片到本地只读临时目录（规避 300s 过期与网关抓图失败）
+    if (!attachments.length && !resolvedMedia.length) {
+      this.store.addEvent(
+        `TAPD: 未发现可下载的附件或图片/视频，继续文本调查（耗时 ${Math.round((Date.now() - started) / 1000)}s）`,
+        "debug",
+        bug.id,
+      );
+      return { bug, media: [], attachmentDirUsed: false };
+    }
+
+    const materialized = await materializeBugAttachmentsAndMedia({
+      attachments,
+      mediaInputs: resolvedMedia,
+      resolveDownloadUrl: async (att) => {
+        if (client.resolveAttachmentDownloadUrl) {
+          return client.resolveAttachmentDownloadUrl(att, { signal });
+        }
+        return att.url && /^https?:\/\//i.test(att.url) ? att.url : undefined;
+      },
+      ensureTargetDir: ensureAttachmentDir,
+      signal,
+    });
+    if (attachments.length && (fetchedAttachments !== undefined || materialized.logs.length)) {
+      bug.raw.attachments = attachments;
+    }
+    if (materialized.logs.length) {
+      const existingLogs = Array.isArray(bug.raw.logs)
+        ? [...(bug.raw.logs as unknown[])]
+        : bug.raw.logs
+          ? [bug.raw.logs]
+          : [];
+      for (const logItem of materialized.logs) {
+        const header = `【附件日志】${logItem.name} (本地文件: ${logItem.localPath}, ${Math.round(logItem.sizeBytes / 1024)}KB)`;
+        existingLogs.push(logItem.excerpt ? `${header}\n${logItem.excerpt}` : header);
+      }
+      bug.raw.logs = existingLogs;
+      this.store.addEvent(
+        `TAPD: 已下载 ${materialized.logs.length} 个日志/文本附件到本地并提取关键片段`,
+        "info",
+        bug.id,
+      );
+    }
+    for (const warn of materialized.warnings) {
+      this.store.addEvent(`TAPD: ${warn}`, "warn", bug.id);
+    }
+    const imgCount = materialized.media.filter((item) => item.kind === "image").length;
+    const inlineImgCount = materialized.media.filter((item) => item.kind === "image" && Boolean(item.base64Data || item.localPath)).length;
+    const videoCount = materialized.media.filter((item) => item.kind === "video").length;
+    if (materialized.media.length) {
+      this.store.addEvent(
+        `TAPD: 已解析 ${imgCount} 张图片（${inlineImgCount} 张已本地缓存为多模态输入）、${videoCount} 个视频（耗时 ${Math.round((Date.now() - started) / 1000)}s）`,
+        "info",
+        bug.id,
+      );
+    } else if (!materialized.logs.length) {
+      this.store.addEvent(
+        `TAPD: 未发现可发送的图片/视频或日志附件，继续文本调查（耗时 ${Math.round((Date.now() - started) / 1000)}s）`,
+        "debug",
+        bug.id,
+      );
+    }
+    return {
+      bug,
+      media: materialized.media,
+      attachmentDirUsed: materialized.downloadedFilesCount > 0,
+    };
   }
 
   constructor(config: Config, store: StateStore) {
@@ -1326,7 +1475,7 @@ export class Worker {
     return true;
   }
 
-  async processBug(bug: Bug): Promise<void> {
+  async processBug(inputBug: Bug): Promise<void> {
     // 双保险：全局 provider 冷却期间不得开始任何新尝试。fetchActionable 已拦一层，
     // 但批量入口（CLI runBatch 等）可能持有提前取好的快照，所以在真正的执行入口再查一次，
     // 绝不把工单喂给已知不可用的 provider。
@@ -1334,8 +1483,21 @@ export class Worker {
     // 记录本次尝试开始时的 generation：如果尝试期间人工点过「重试」（明确解除冷却），
     // 那么迟到的 provider 错误不得再把冷却重新打开，否则用户点了重试却仍然没有反应。
     const cooldownEpochAtStart = this.store.providerCooldownEpoch();
+    // 本次尝试的只读附件临时目录：保存下载好的日志/文本/图片附件，finally 统一清理。
+    let attemptAttachmentDir: string | undefined;
+    const ensureAttachmentDir = (): string => {
+      attemptAttachmentDir ??= fs.mkdtempSync(path.join(os.tmpdir(), "omp-att-"));
+      return attemptAttachmentDir;
+    };
+    const preparedEvidence = await this.prepareBugEvidence(inputBug, ensureAttachmentDir);
+    const bug = preparedEvidence.bug;
+    const attemptMedia = preparedEvidence.media;
+    const attachmentExtraDirs = preparedEvidence.attachmentDirUsed && attemptAttachmentDir
+      ? [attemptAttachmentDir]
+      : [];
     const auditAttemptId = this.store.audit.begin({
-      bug_id: bug.id, workspace_id: bug.workspace_id, input: buildBugContext(bug),
+      bug_id: bug.id, workspace_id: bug.workspace_id,
+      input: buildBugContext(bug, { ignoredCommentAuthors: this.ignoredCommentAuthors() }),
       metadata: {
         // 口径澄清：这里记的是「没配角色模型时的默认回退模型」，**不是**本次任务实际调用的模型。
         // 真正调用过的 role/model 只以本尝试的 agent_input 事件为准（web 详情的 actual_models）。
@@ -1494,7 +1656,7 @@ export class Worker {
       // ---- 带证据的重试：把之前的失败记录压缩成提示，喂给全新上下文的 Agent ----
       const retryEntries = this.retryEvidenceEntries(bug.id);
       const retryText = formatRetryEvidence(retryEntries);
-      const investigationMedia = await this.mediaInputsForBug(bug);
+      const investigationMedia = attemptMedia;
       const attempts = Number(this.store.getJob(bug.id)?.attempts ?? 0) + 1;
       const agent = new OmpAgent(this.config);
       // 评审模型的唯一入口：agents.roles.review.model > omp.provider 默认模型（旧 review.model 已移除）。
@@ -1526,7 +1688,7 @@ export class Worker {
       ])];
       const workspaceRoots = this.workspaceRoots(repo);
       contextKey = createHash("sha256").update(JSON.stringify({ context: admission.context, roots: workspaceRoots })).digest("hex");
-      const investigationAdditionalDirs = this.additionalPaths(repo);
+      const investigationAdditionalDirs = [...this.additionalPaths(repo), ...attachmentExtraDirs];
       if (investigationMcpServers.length) {
         this.store.addEvent(
           `MCP: 本次调查选择：${investigationMcpServers.join(", ")}；其中强制可用：${resourceMcpServers.join(", ") || "无"}`,
@@ -1903,7 +2065,10 @@ export class Worker {
           bug.id,
         );
       }
-      const implementationAdditionalDirs = gitAttempts.map((attempt) => attempt.config.path);
+      const implementationAdditionalDirs = [
+        ...gitAttempts.map((attempt) => attempt.config.path),
+        ...attachmentExtraDirs,
+      ];
       const p4Targets = p4ReconcileTargets(investigation.planned_files);
       if (p4Targets.length) {
         try {
@@ -1968,7 +2133,7 @@ export class Worker {
         "info",
         bug.id,
       );
-      const implementationMedia = await this.mediaInputsForBug(bug);
+      const implementationMedia = attemptMedia;
       phase = "implementation";
       this.applyStage("implementation");
       const searchPaths = defaultSearchPaths(repo.path, investigation.planned_files.flatMap((file) => {
@@ -2175,7 +2340,7 @@ export class Worker {
             verified.diff,
             verified.summary,
             implementationAdditionalDirs,
-            await this.mediaInputsForBug(bug),
+            attemptMedia,
             resourceMcpServers,
           );
           this.store.updateJob(bug.id, { review_findings: review });
@@ -2239,7 +2404,7 @@ export class Worker {
               onFileWrite: (file?: string) =>
                 this.recordWriteIntent(bug.id, p4!, investigation.planned_files, file),
               cancelEvent: this.cancelEvent,
-              media: await this.mediaInputsForBug(bug),
+              media: attemptMedia,
             } as const;
             try {
               result = await agent.run(correctionOptions);
@@ -2319,7 +2484,7 @@ export class Worker {
               verified.diff,
               verified.summary,
               implementationAdditionalDirs,
-              await this.mediaInputsForBug(bug),
+              attemptMedia,
               resourceMcpServers,
             );
             this.store.updateJob(bug.id, { review_findings: review });
@@ -2663,6 +2828,9 @@ export class Worker {
       });
       if (attemptSessionDir) {
         try { fs.rmSync(attemptSessionDir, { recursive: true, force: true }); } catch { /* ignore */ }
+      }
+      if (attemptAttachmentDir) {
+        try { fs.rmSync(attemptAttachmentDir, { recursive: true, force: true }); } catch { /* ignore */ }
       }
     }
   }

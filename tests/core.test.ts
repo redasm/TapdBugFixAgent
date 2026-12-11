@@ -5394,6 +5394,120 @@ describe("TapdMcpClient 首次调用可发现工具", () => {
     expect(mcpMockState.calledTools).toContain("tapd_get_image_url");
     expect(media).toEqual([{ kind: "image", url: "https://tapd.example/temp.png?expires=300" }]);
   });
+
+  it("getComments 与 getAttachments 拉取全量评论及非媒体日志附件，并解析 preview_attachments 预览地址", async () => {
+    mcpMockState.tools = [
+      {
+        name: "tapd_get_comments",
+        description: "获取评论",
+        inputSchema: { type: "object", properties: { workspace_id: { type: "number" }, entry_id: { type: "string" }, entry_type: { type: "string" } } },
+      },
+      {
+        name: "tapd_get_attachments",
+        description: "获取附件",
+        inputSchema: { type: "object", properties: { workspace_id: { type: "number" }, entity_id: { type: "string" }, entity_type: { type: "string" } } },
+      },
+      {
+        name: "tapd_get_attachment_download_url",
+        description: "获取附件下载链接",
+        inputSchema: { type: "object", properties: { workspace_id: { type: "number" }, id: { type: "string" }, filename: { type: "string" } } },
+      },
+    ];
+    const client = new TapdMcpClient("12345678", { transport: "stdio" });
+
+    mcpMockState.callResult = {
+      structuredContent: {
+        result: {
+          data: [
+            { Comment: { id: "c1", author: "QA", description: "<p>补充日志线索</p>" } },
+            { Comment: { id: "c2", author: "jenkins.nami", description: "CI build #1" } },
+          ],
+        },
+      },
+      content: [],
+    } as never;
+    const comments = await client.getComments("1001");
+    expect(comments).toHaveLength(2);
+    expect(comments[0]).toMatchObject({ author: "QA" });
+
+    mcpMockState.callResult = {
+      structuredContent: {
+        result: {
+          data: [
+            { Attachment: { id: "a1", filename: "crash.log", content_type: "text/plain" } },
+            { Attachment: { id: "a2", filename: "shot.png", content_type: "image/png" } },
+          ],
+        },
+      },
+      content: [],
+    } as never;
+    const attachments = await client.getAttachments("1001");
+    expect(attachments.map((a) => a.name)).toEqual(["crash.log", "shot.png"]);
+
+    mcpMockState.callResult = {
+      structuredContent: {
+        result: { data: { download_url: "https://file.tapd.cn/tmp/video.mp4?salt=ok" } },
+      },
+      content: [],
+    } as never;
+    const bug = makeBug({
+      description: '<video src="https://file.tapd.cn/12345678/attachments/preview_attachments/998877/bug_description"></video>',
+      raw: {
+        description: '<video src="https://file.tapd.cn/12345678/attachments/preview_attachments/998877/bug_description"></video>',
+        attachments: [{ id: "a1", name: "crash.log", url: "" }],
+      },
+    });
+    const media = await client.resolveMediaInputs(bug);
+    expect(mcpMockState.calledTools).toContain("tapd_get_attachment_download_url");
+    expect(media).toEqual([{ kind: "video", url: "https://file.tapd.cn/tmp/video.mp4?salt=ok" }]);
+  });
+
+  it("优先调用 tapd_mini_get_attachments(entry_id) 与 tapd_mini_get_attachment_download_url，并严格过滤跨单附件", async () => {
+    mcpMockState.tools = [
+      {
+        name: "tapd_get_attachments",
+        description: "标准附件（传 entity_id）",
+        inputSchema: { type: "object", properties: { workspace_id: { type: "number" }, entity_id: { type: "string" } } },
+      },
+      {
+        name: "tapd_mini_get_attachments",
+        description: "按 entry_id 筛选附件",
+        inputSchema: { type: "object", properties: { workspace_id: { type: "number" }, entry_id: { type: "string" } } },
+      },
+      {
+        name: "tapd_mini_get_attachment_download_url",
+        description: "走 /attachments/down",
+        inputSchema: { type: "object", properties: { workspace_id: { type: "number" }, id: { type: "string" } } },
+      },
+    ];
+    mcpMockState.calledTools = [];
+    const client = new TapdMcpClient("12345678", { transport: "stdio" });
+    mcpMockState.callResult = {
+      structuredContent: {
+        result: {
+          data: [
+            { Attachment: { id: "a1", entry_id: "1001", filename: "mine.log", content_type: "text/plain" } },
+            { Attachment: { id: "a2", entry_id: "9999", filename: "other_bug.log", content_type: "text/plain" } },
+          ],
+        },
+      },
+      content: [],
+    } as never;
+    const attachments = await client.getAttachments("1001");
+    expect(mcpMockState.calledTools).toContain("tapd_mini_get_attachments");
+    expect(mcpMockState.calledTools).not.toContain("tapd_get_attachments");
+    expect(attachments.map((a) => a.name)).toEqual(["mine.log"]);
+
+    mcpMockState.callResult = {
+      structuredContent: {
+        result: { Attachment: { download_url: "https://file.tapd.cn/attachments/tmp_download/mine" } },
+      },
+      content: [],
+    } as never;
+    const url = await client.resolveAttachmentDownloadUrl({ id: "a1", name: "mine.log", url: "" });
+    expect(mcpMockState.calledTools).toContain("tapd_mini_get_attachment_download_url");
+    expect(url).toBe("https://file.tapd.cn/attachments/tmp_download/mine");
+  });
 });
 
 describe("TapdMcpClient 超时/断连后不复用卡死的连接", () => {

@@ -317,6 +317,11 @@ web:
 tapd:
   backend: mcp
   access_token: ""        # 个人访问令牌（Tapd 个人设置 -> 个人访问令牌 创建）
+  # 可选：额外忽略的机器人/自动化评论作者（不区分大小写，包含匹配）。
+  # 内置已自动过滤 jenkins.nami、jenkins、TapdBugFixAgent、*bot*、蓝盾/流水线/系统通知等。
+  ignored_comment_authors:
+    - "jenkins.nami"
+    - "TapdBugFixAgent"
   mcp:
     transport: stdio
     command: "npx"

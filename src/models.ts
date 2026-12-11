@@ -20,14 +20,47 @@ const _NAMED_ENTITIES: Record<string, string> = {
   bull: "•", rsquo: "’", lsquo: "‘", rdquo: "”", ldquo: "“",
 };
 
-/** 去掉 Tapd description 里的 HTML 标签并还原实体（对齐 Python html.unescape 常用子集）。 */
+/** 还原 HTML 实体（对齐 Python html.unescape 常用子集）。 */
+export function decodeHtmlEntities(text: string): string {
+  return text
+    .replace(/&#x([0-9a-fA-F]+);/g, (_m, hex: string) => {
+      const cp = parseInt(hex, 16);
+      return Number.isFinite(cp) && cp >= 0 && cp <= 0x10ffff ? String.fromCodePoint(cp) : "";
+    })
+    .replace(/&#(\d+);/g, (_m, dec: string) => {
+      const cp = parseInt(dec, 10);
+      return Number.isFinite(cp) && cp >= 0 && cp <= 0x10ffff ? String.fromCodePoint(cp) : "";
+    })
+    .replace(/&([a-zA-Z]+);/g, (m, name: string) => _NAMED_ENTITIES[name] ?? m);
+}
+
+/** 去掉 Tapd description/comment 里的 HTML 标签并还原实体，同时保留超链接 URL 与段落换行。 */
 export function stripHtml(text: unknown): string {
-  let out = String(text ?? "").replace(_HTML_TAG_RE, " ");
-  out = out.replace(/&#x([0-9a-fA-F]+);/g, (_m, hex: string) =>
-    String.fromCodePoint(parseInt(hex, 16))).replace(/&#(\d+);/g, (_m, dec: string) =>
-    String.fromCodePoint(parseInt(dec, 10))).replace(/&([a-zA-Z]+);/g, (m, name: string) =>
-    _NAMED_ENTITIES[name] ?? m);
-  return out.replace(_WS_RE, " ").trim();
+  let out = String(text ?? "");
+  // 保留 <a href="https?://...">文字</a> 中的真实 URL，避免 CrashSight/Sentry/在线表链接在去标签时被抹除。
+  out = out.replace(
+    /<a\b[^>]*?\bhref\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))[^>]*>([\s\S]*?)<\/a>/gi,
+    (_m, dq: string | undefined, sq: string | undefined, uq: string | undefined, inner: string) => {
+      const rawHref = decodeHtmlEntities((dq ?? sq ?? uq ?? "").trim());
+      const label = decodeHtmlEntities(inner.replace(_HTML_TAG_RE, " ")).replace(_WS_RE, " ").trim();
+      if (!/^https?:\/\//i.test(rawHref)) return label;
+      if (!label) return rawHref;
+      if (label.includes(rawHref)) return label;
+      return `${label} (${rawHref})`;
+    },
+  );
+  // 将块级结束标签与 <br> 转为换行，保留复现步骤与分段结构。
+  out = out
+    .replace(/<br\s*\/?>/gi, "\n")
+    .replace(/<\/(?:p|div|li|tr|h[1-6]|pre|blockquote)>/gi, "\n")
+    .replace(_HTML_TAG_RE, " ");
+  out = decodeHtmlEntities(out);
+  return out
+    .split(/\r?\n/)
+    .map((line) => line.replace(_WS_RE, " ").trim())
+    .join("\n")
+    .replace(/\n{3,}/g, "\n\n")
+    .trim();
 }
 
 export function truncate(text: string | null | undefined, limit: number): string {

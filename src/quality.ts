@@ -1,6 +1,6 @@
 /** 自动修复输入质量：把 TAPD 字段整理成稳定上下文，并在修改代码前做准入判断。 */
 
-import type { Bug } from "./models.js";
+import { decodeHtmlEntities, stripHtml, type Bug } from "./models.js";
 
 export interface BugContext {
   title: string;
@@ -47,8 +47,10 @@ const firstText = (raw: Record<string, unknown>, keys: string[]): string => {
 
 const descriptionSection = (description: string, labels: string[]): string => {
   const escaped = labels.map((label) => label.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|");
-  const nextLabels = "复现步骤|重现步骤|操作步骤|预期结果|期望结果|实际结果|当前结果|环境|版本|日志";
-  const match = description.match(new RegExp(`(?:${escaped})[：:]\\s*([\\s\\S]*?)(?=(?:${nextLabels})[：:]|$)`, "i"));
+  const allLabels = "复现步骤|重现步骤|操作步骤|稳定复现手段|复现手段|复现|预期结果|期望结果|期望|预期|实际结果|当前结果|表现|结果|环境|版本|日志";
+  const startPattern = `(?:(?:【)?(?:${escaped})(?:】)?[：:]\\s*|(?:^|\\n)\\s*(?:【)?(?:${escaped})(?:】)?\\s*\\n)`;
+  const endPattern = `(?=(?:【)?(?:${allLabels})(?:】)?[：:]|(?:^|\\n)\\s*(?:【)?(?:${allLabels})(?:】)?\\s*\\n|$)`;
+  const match = description.match(new RegExp(`${startPattern}([\\s\\S]*?)${endPattern}`, "i"));
   return match?.[1]?.trim() ?? "";
 };
 
@@ -60,6 +62,51 @@ const collectStrings = (value: unknown): string[] => {
   return one ? [one] : [];
 };
 
+export interface BugContextOptions {
+  ignoredCommentAuthors?: string[];
+}
+
+/** 内置机器人评论作者黑名单（忽略大小写子串/前缀匹配，可用 tapd.ignored_comment_authors 追加）。 */
+export const DEFAULT_IGNORED_COMMENT_AUTHORS: readonly string[] = [
+  "jenkins.nami",
+  "jenkins",
+  "tapdbugfixagent",
+  "tapd_my_token",
+  "bugfix-agent",
+  "bugfix_agent",
+  "bkci",
+  "机器人",
+  "系统通知",
+  "自动通知",
+  "流水线",
+  "构建系统",
+  "蓝盾",
+];
+
+const BOT_AUTHOR_TOKEN_RE = /(?:^|[\s._/-])(?:bot|robot|ci|cd|webhook|notifier|noreply|autobuild|auto[_-]?fix|system)(?:$|[\s._/-])/i;
+const BOT_COMMENT_BODY_RE = /^(?:\[TapdBugFixAgent\]|\[Jenkins\]|\[CI\]|\[AutoBuild\]|\[蓝盾\]|\[机器人\]|\[系统通知\]|TapdBugFixAgent\s*(?:自动|已|检测))/i;
+const BOT_COMMENT_INLINE_RE = /\[TapdBugFixAgent\]/;
+
+/** 判断 TAPD 评论是否来自机器人/CI/自动修复 Agent（支持作者名与正文双维度识别）。 */
+export function isBotComment(
+  author: string,
+  body: string,
+  extraIgnoredAuthors: readonly string[] = [],
+): boolean {
+  const normalizedAuthor = author.trim().toLowerCase();
+  const normalizedBody = body.trim();
+  if (normalizedBody && (BOT_COMMENT_BODY_RE.test(normalizedBody) || BOT_COMMENT_INLINE_RE.test(normalizedBody))) {
+    return true;
+  }
+  if (!normalizedAuthor) return false;
+  const extraList = extraIgnoredAuthors.map((item) => item.trim().toLowerCase()).filter(Boolean);
+  const blocklist = [...DEFAULT_IGNORED_COMMENT_AUTHORS, ...extraList];
+  if (blocklist.some((pattern) => normalizedAuthor === pattern || normalizedAuthor.includes(pattern))) {
+    return true;
+  }
+  return BOT_AUTHOR_TOKEN_RE.test(normalizedAuthor);
+}
+
 const collectAttachments = (value: unknown): string[] => {
   if (!Array.isArray(value)) return collectStrings(value);
   const attachments: string[] = [];
@@ -70,39 +117,65 @@ const collectAttachments = (value: unknown): string[] => {
     }
     const data = item as Record<string, unknown>;
     const name = firstText(data, ["name", "filename", "file_name", "attachment_name", "title"]);
+    const localPath = firstText(data, ["local_path", "localPath"]);
     const url = firstText(data, ["download_url", "url", "path"]);
-    if (name || url) attachments.push(name && url ? `${name}: ${url}` : name || url);
+    if (name && localPath) {
+      attachments.push(`${name} (本地文件: ${localPath})`);
+    } else if (name || url) {
+      attachments.push(name && url ? `${name}: ${url}` : name || url);
+    }
   }
   return attachments;
 };
 
-const collectComments = (value: unknown): string[] => {
-  if (!Array.isArray(value)) return collectStrings(value);
+const collectComments = (value: unknown, ignoredCommentAuthors: readonly string[] = []): string[] => {
+  if (!Array.isArray(value)) {
+    return collectStrings(value)
+      .map((item) => stripHtml(item))
+      .filter((body) => Boolean(body) && !isBotComment("", body, ignoredCommentAuthors));
+  }
   const comments: string[] = [];
   for (const item of value) {
     if (!item || typeof item !== "object") {
-      comments.push(...collectStrings(item));
+      const body = stripHtml(textValue(item));
+      if (body && !isBotComment("", body, ignoredCommentAuthors)) comments.push(body);
       continue;
     }
     const data = item as Record<string, unknown>;
-    const body = firstText(data, ["description", "content", "comment", "text"]);
+    const rawBody = firstText(data, ["description", "content", "comment", "text"]);
+    const body = stripHtml(rawBody);
     const author = firstText(data, ["author", "creator", "user", "name"]);
-    if (body) comments.push(author ? `${author}: ${body}` : body);
+    if (!body) continue;
+    if (isBotComment(author, body, ignoredCommentAuthors)) continue;
+    comments.push(author ? `${author}: ${body}` : body);
   }
   return comments;
 };
 
+const extractRawHtmlUrls = (value: unknown): string[] => {
+  if (typeof value !== "string" || !value.includes("<")) return [];
+  const urls: string[] = [];
+  for (const match of value.matchAll(/<a\b[^>]*?\bhref\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/gi)) {
+    const href = decodeHtmlEntities((match[1] ?? match[2] ?? match[3] ?? "").trim());
+    if (/^https?:\/\//i.test(href)) urls.push(href);
+  }
+  return urls;
+};
+
+const DIRECT_FILE_OR_TAPD_MEDIA_URL_RE = /(?:^https?:\/\/file\.tapd\.cn\/|\/(?:attachments|tfl)\/|(?:\.(?:avif|bmp|gif|jpe?g|png|svg|webp|avi|m4v|mkv|mov|mp4|mpeg|mpg|webm|zip|rar|7z|gz|tar|dmp|log|txt|csv)(?:$|[?#])))/i;
+const DIAGNOSTIC_LINK_RE = /(?:crashsight|sentry|bugly|crash-report|kibana|grafana|datadog|jaeger|logview|elk|apm|diagnos|issue|exception|error|crash|stack|docs\.qq\.com|doc\.weixin\.qq\.com|feishu\.cn|larkoffice\.com|yuque\.com|kdocs\.cn|alidocs|confluence|jira|notion\.so|tapd\.cn\/(?:tapd_fe\/)?\d+\/(?:bugtrace|bug|prong|markdown_wikis|story|task))/i;
+
 const diagnosticLinks = (...values: string[]): string[] => {
   const links: string[] = [];
   for (const value of values) {
-    for (const match of value.matchAll(/https?:\/\/[^\s<>"']+/gi)) {
-      const url = match[0].replace(/[),.;，。；]+$/g, "");
-      if (/crashsight|sentry|crash-report|issue|exception|error/i.test(url)) links.push(url);
+    for (const match of value.matchAll(/https?:\/\/[^\s<>"'）)]+/gi)) {
+      const url = match[0].replace(/[),.;，。；\]】>]+$/g, "");
+      if (!url || DIRECT_FILE_OR_TAPD_MEDIA_URL_RE.test(url)) continue;
+      if (DIAGNOSTIC_LINK_RE.test(url)) links.push(url);
     }
   }
   return [...new Set(links)];
 };
-
 const crashDiagnostic = (text: string): boolean =>
   /(?:crashsight|sentry|fatal\s+error|crash|崩溃|异常进程|异常线程|出错堆栈|stack\s*trace|checkverify|assert(?:ion)?|ensure\s*failed|exception|\.cpp:\d+|\.h:\d+)/i.test(text);
 
@@ -122,18 +195,20 @@ const inferModule = (title: string, description: string): string => {
   return labels.find((label) => !/^(?:CrashSight一键提单|Crash|崩溃)$/i.test(label)) ?? "";
 };
 
-export const buildBugContext = (bug: Bug): BugContext => {
+export const buildBugContext = (bug: Bug, options: BugContextOptions = {}): BugContext => {
   const raw = bug.raw ?? {};
+  const ignoredAuthors = options.ignoredCommentAuthors ?? [];
   const description = bug.description.trim();
-  const comments = collectComments(raw.comments ?? raw.comment_list);
+  const rawComments = raw.comments ?? raw.comment_list;
+  const comments = collectComments(rawComments, ignoredAuthors);
   const attachments = collectAttachments(raw.attachments ?? raw.attachment_list);
   const logs = collectStrings(raw.logs ?? raw.log ?? raw.stack_trace ?? raw.stack);
   const reproduction = firstText(raw, ["steps", "reproduction_steps", "reproduce_steps", "repro_steps"])
-    || descriptionSection(description, ["复现步骤", "重现步骤", "操作步骤"]);
+    || descriptionSection(description, ["复现步骤", "重现步骤", "操作步骤", "稳定复现手段", "复现手段", "复现"]);
   const expected = firstText(raw, ["expectation", "expected", "expected_result"])
-    || descriptionSection(description, ["预期结果", "期望结果"]);
+    || descriptionSection(description, ["预期结果", "期望结果", "期望", "预期"]);
   const actual = firstText(raw, ["actual", "actual_result", "current_result"])
-    || descriptionSection(description, ["实际结果", "当前结果"]);
+    || descriptionSection(description, ["实际结果", "当前结果", "表现", "结果"]);
 
   const environment: string[] = [];
   const envFields: Array<[string, string[]]> = [
@@ -147,6 +222,8 @@ export const buildBugContext = (bug: Bug): BugContext => {
     if (value) environment.push(`${label}: ${value}`);
   }
 
+  // 同时兜底扫描 raw.description 里的 HTML <a href>（兼容未走 stripHtml 直接构造的 Bug 对象）。
+  const rawDescUrls = extractRawHtmlUrls(raw.description);
   return {
     title: bug.title.trim(),
     module: bug.module.trim() || inferModule(bug.title, description),
@@ -156,7 +233,7 @@ export const buildBugContext = (bug: Bug): BugContext => {
     actual_result: actual,
     environment,
     logs,
-    diagnostic_links: diagnosticLinks(description, ...logs, ...comments, ...attachments),
+    diagnostic_links: diagnosticLinks(description, ...rawDescUrls, ...logs, ...comments, ...attachments),
     comments,
     attachments,
   };
